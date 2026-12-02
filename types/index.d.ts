@@ -61,6 +61,8 @@ export interface SwitchSnapshot {
   denied: string[]
   /** 目标模式补充挂载的工具名；回退时从 agent scope 卸载。 */
   attached: string[]
+  /** 尝试补挂但失败的工具（依赖目标模式的私有服务等），带失败原因。 */
+  attachFailed?: { name: string; reason: string }[]
   /** 是否已成功注册到 agent scope（false 表示只做了提示词层的软切换）。 */
   scoped: boolean
 }

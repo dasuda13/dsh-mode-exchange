@@ -4,6 +4,38 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.11] - 2026-12-02
+
+### 修复
+- **自定义预设的新工具终于能挂上了**（反馈：「没法加载自定义预设的新工具」）。
+  宿主 `tools.definitions(scope)` 从 0.2.2 起返回的是 `ToolDefinition[]` **数组**，
+  而插件只按 `Map` / 普通对象两种形状解析，数组于是被 `Object.entries` 展开成
+  `"0"`、`"1"`、`"2"` 这类下标：目标模式的工具名与当前会话的工具名双双变成下标、
+  永远相等 → 「目标模式有、当前没有」恒为空集 → 补挂分支一次都没执行过，
+  自定义预设里新增的工具全部挂不上。现在三种形状都接住（数组按 `definition.name` 取名）。
+- **卸载路径同样修好**：`deny` 名单里塞进下标时 `tools.restrict()` 会整体抛
+  `names unknown global tool`，异常被 catch 吞掉后什么都没卸载。现在改为只用真实工具名，
+  并且先按 `view(agent).restrictableNames` 过滤 —— 上一轮补挂进本作用域的工具不在
+  可限制名单里，混进 `deny` 会让整批限制失效，现在这类工具单独跳过并记 debug 日志。
+- **条件型工具保留 `when`**：补挂时把 `view(scope).registrations` 里的 `when` 一起
+  带过去。宿主把「没有 `when`」当作无条件可见，丢失会让按需工具在本会话里变成一直可用。
+
+### 新增
+- **挂载失败可见**：补挂失败的工具不再静默丢弃，而是收集成
+  `snapshot.attachFailed[{ name, reason }]` 落盘，并在命令输出、对话内提示与面板快照卡片
+  里列出；软切换的提示词也会告诉模型「这些工具属于本模式但依赖它自己的私有服务」。
+  此前内层 catch 完全静默，用户只看到「切换成功」却少了几个工具。
+- `/switch-mode` 成功提示补上「已新增挂载 N 个工具」。
+- 新增 `scripts/smoke-switch.mjs`（26 项断言）：用按宿主真实语义建模的假工具层
+  （数组返回、preset/agent 两层、`restrictableNames`、带 `when` 的注册、旧宿主无 `view`）
+  直接测 `toolsetOfMode` / `currentToolsOf` / `switchMode` / `revertMode` 与快照往返，
+  已接入 `npm run smoke`。
+
+### 测试
+- `smoke-apply` / `smoke-inject` / `smoke-migrate` 的 `tools.definitions()` mock
+  从返回 `Map` 改为返回**数组**（与宿主一致），并补上 `view()`。
+  之前正是这个 mock 掩盖了上述 bug。
+
 ## [0.1.10] - 2026-11-23
 
 ### 修复

@@ -310,6 +310,11 @@ function registerSwitchCommand(ctx, config, capabilities) {
       if (result.snapshot.attached.length > 0) {
         lines.push(`已补挂（目标模式新增）：${result.snapshot.attached.join('、')}`)
       }
+      const failed = Array.isArray(result.snapshot.attachFailed) ? result.snapshot.attachFailed : []
+      if (failed.length > 0) {
+        lines.push(`未能补挂（依赖目标模式的私有服务）：${failed.map(item => item.name).join('、')}`)
+        lines.push('需要这些工具时，请用 /migrate-session 以该模式重建会话。')
+      }
       if (result.snapshot.scoped !== true) {
         lines.push('注意：本次未能建立作用域级工具注册，只做了提示词层切换（详见 /switch-mode --list 与插件日志）。')
       }

@@ -43,6 +43,11 @@ export async function init(path) {
       at: typeof snapshot.at === 'number' ? snapshot.at : Date.now(),
       denied: Array.isArray(snapshot.denied) ? snapshot.denied.filter(name => typeof name === 'string') : [],
       attached: Array.isArray(snapshot.attached) ? snapshot.attached.filter(name => typeof name === 'string') : [],
+      attachFailed: Array.isArray(snapshot.attachFailed)
+        ? snapshot.attachFailed
+          .filter(item => item !== null && typeof item === 'object' && typeof item.name === 'string')
+          .map(item => ({ name: item.name, reason: typeof item.reason === 'string' ? item.reason : '' }))
+        : [],
       scoped: snapshot.scoped === true,
     })
   }

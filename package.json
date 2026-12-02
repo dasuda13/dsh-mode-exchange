@@ -1,6 +1,6 @@
 {
   "name": "dsh-mode-exchange",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": false,
   "license": "MIT",
   "description": "在已存在的 DSH 会话中切换 Agent 模式（软切换），以及按目标模式迁移重建会话（真导入原生消息序列）。",
@@ -50,7 +50,7 @@
     "build": "node scripts/build-client.mjs",
     "check": "node scripts/build-client.mjs --check",
     "test": "node scripts/smoke-render.mjs",
-    "smoke": "node scripts/smoke-imports.mjs && node scripts/smoke-inject.mjs && node scripts/smoke-apply.mjs && node scripts/smoke-host.mjs && node scripts/smoke-seed.mjs && node scripts/smoke-migrate.mjs && node scripts/smoke-menu.mjs && node scripts/smoke-handoff.mjs && node scripts/smoke-render.mjs",
+    "smoke": "node scripts/smoke-imports.mjs && node scripts/smoke-inject.mjs && node scripts/smoke-apply.mjs && node scripts/smoke-host.mjs && node scripts/smoke-seed.mjs && node scripts/smoke-migrate.mjs && node scripts/smoke-switch.mjs && node scripts/smoke-menu.mjs && node scripts/smoke-handoff.mjs && node scripts/smoke-render.mjs",
     "probe": "node scripts/probe.js --print"
   },
   "engines": {

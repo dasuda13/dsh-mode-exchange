@@ -22,10 +22,13 @@ function makeLogger() {
   return { info: emit('info'), warn: emit('warn'), debug: emit('debug'), error: emit('error') }
 }
 
+// 宿主 0.2.2 起 definitions() 返回 ToolDefinition[]（数组）；mock 必须照真实形状来，
+// 否则「按 Map 遍历数组拿到下标」这类 bug 在单测里看不出来。
 const toolsService = {
   guard(fn) { guards.push(fn); return () => {} },
   restrict() { return () => {} },
-  definitions() { return new Map() },
+  definitions() { return [] },
+  view() { return { visible: new Map(), registrations: new Map(), restrictableNames: new Set() } },
   register() { return () => {} },
   get() { return undefined },
 }

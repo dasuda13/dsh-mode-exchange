@@ -266,7 +266,7 @@ export function absoluteFrom(path, base) {
 /**
  * 惰性日志器：拿不到宿主 logger 时退到 console，且永不抛出。
  * @param {any} ctx
- * @returns {{ info: (m: string) => void, warn: (m: string) => void, error: (m: string, e?: unknown) => void }}
+ * @returns {{ info: (m: string) => void, warn: (m: string) => void, debug: (m: string) => void, error: (m: string, e?: unknown) => void }}
  */
 export function createLogger(ctx) {
   const emit = (level, message, error) => {
@@ -288,6 +288,8 @@ export function createLogger(ctx) {
   return {
     info: message => emit('info', message),
     warn: message => emit('warn', message),
+    // 诊断级：宿主 logger 没有 debug 通道时落到 console.log，不参与用户可见输出
+    debug: message => emit('debug', message),
     error: (message, error) => emit('error', message, error),
   }
 }

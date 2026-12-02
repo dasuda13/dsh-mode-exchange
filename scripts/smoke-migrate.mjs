@@ -69,7 +69,8 @@ function makeServices(options) {
     tools: {
       guard(fn) { sinks.guards.push(fn); return () => {} },
       restrict() { return () => {} },
-      definitions() { return new Map() },
+      // 宿主返回数组，不是 Map
+      definitions() { return [] },
       register() { return () => {} },
       get() { return undefined },
     },

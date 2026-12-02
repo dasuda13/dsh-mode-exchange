@@ -78,35 +78,85 @@ export async function checkSwitchable(ctx, sessionId) {
  * @param {string} modeId
  * @returns {Promise<{ names: Set<string>, definitions: Map<string, any> }>}
  */
+function emptyToolset() {
+  return { names: new Set(), definitions: new Map(), whens: new Map() }
+}
+
+/**
+ * 把 `tools.definitions(scope)` 的返回值规范化成「名字集合 + 定义表 + 条件表」。
+ *
+ * 宿主 0.2.2 起 `definitions()` 返回的是 `readonly ToolDefinition[]`（**数组**）。
+ * 早期版本可能是 Map 或普通对象，所以三种形状都要接住。数组这一支必须用
+ * `definition.name` 取名：若按 `Object.entries` 遍历数组，拿到的是 "0"、"1"、"2"
+ * 这种下标，于是「目标模式有、当前没有」永远算成空集 —— 补挂分支一次都不会执行，
+ * 自定义预设里新增的工具就永远挂不上（这就是「没法加载自定义预设的新工具」的成因）。
+ *
+ * @param {any} tools
+ * @param {any} scope Agent 或 preset 的 scope key
+ * @returns {{ names: Set<string>, definitions: Map<string, any>, whens: Map<string, any> }}
+ */
+function collectToolset(tools, scope) {
+  const result = emptyToolset()
+  const raw = tools.definitions(scope)
+  if (Array.isArray(raw)) {
+    for (const definition of raw) {
+      const name = definition?.name
+      if (typeof name !== 'string' || name.length === 0) continue
+      result.names.add(name)
+      result.definitions.set(name, definition)
+    }
+  } else if (raw instanceof Map) {
+    for (const [name, definition] of raw.entries()) {
+      result.names.add(name)
+      result.definitions.set(name, definition)
+    }
+  } else if (raw !== null && typeof raw === 'object') {
+    for (const [name, definition] of Object.entries(raw)) {
+      result.names.add(name)
+      result.definitions.set(name, definition)
+    }
+  }
+  // 注册时要带上 `when`：宿主在 `executable()` 里把「没有 when」当作无条件可见，
+  // 条件型工具丢了 when 就会在本会话里变成一直可用。
+  if (typeof tools.view === 'function') {
+    try {
+      const registrations = tools.view(scope)?.registrations
+      if (registrations instanceof Map) {
+        for (const [name, registration] of registrations.entries()) {
+          if (registration?.when !== undefined) result.whens.set(name, registration.when)
+        }
+      }
+    } catch {
+      // 取不到条件就退化为无条件注册
+    }
+  }
+  return result
+}
+
+/**
+ * 求某个模式会拥有的工具集。
+ *
+ * 用 `agentPresets.acquireScope(modeId)` 拿到该 preset 的装配 scope，
+ * 再用 `tools.definitions(scope)` 读出它对模型可见的全部工具。
+ *
+ * @param {any} ctx
+ * @param {string} modeId
+ * @returns {Promise<{ names: Set<string>, definitions: Map<string, any>, whens: Map<string, any> }>}
+ */
 export async function toolsetOfMode(ctx, modeId) {
-  const empty = { names: new Set(), definitions: new Map() }
   const presets = serviceOf(ctx, 'agentPresets')
   const tools = serviceOf(ctx, 'tools')
-  if (typeof presets?.acquireScope !== 'function' || typeof tools?.definitions !== 'function') return empty
+  if (typeof presets?.acquireScope !== 'function' || typeof tools?.definitions !== 'function') return emptyToolset()
   let lease
   try {
     lease = await presets.acquireScope(modeId)
   } catch {
-    return empty
+    return emptyToolset()
   }
   try {
-    const definitions = tools.definitions(lease.key)
-    const names = new Set()
-    const map = new Map()
-    if (definitions instanceof Map) {
-      for (const [name, definition] of definitions.entries()) {
-        names.add(name)
-        map.set(name, definition)
-      }
-    } else if (definitions !== null && typeof definitions === 'object') {
-      for (const [name, definition] of Object.entries(definitions)) {
-        names.add(name)
-        map.set(name, definition)
-      }
-    }
-    return { names, definitions: map }
+    return collectToolset(tools, lease.key)
   } catch {
-    return empty
+    return emptyToolset()
   } finally {
     try {
       await lease?.[Symbol.asyncDispose]?.()
@@ -117,26 +167,52 @@ export async function toolsetOfMode(ctx, modeId) {
 }
 
 /**
+ * 求某个 Agent 当前可见的工具集。
+ * @param {any} ctx
+ * @param {any} agent
+ * @returns {{ names: Set<string>, definitions: Map<string, any>, whens: Map<string, any> }}
+ */
+function currentToolsetOf(ctx, agent) {
+  const tools = serviceOf(ctx, 'tools')
+  if (typeof tools?.definitions !== 'function') return emptyToolset()
+  try {
+    return collectToolset(tools, agent)
+  } catch {
+    // 取不到就返回空集，调用方会退化为「只做提示词切换」
+    return emptyToolset()
+  }
+}
+
+/**
  * 求某个 Agent 当前可见的工具名集合。
  * @param {any} ctx
  * @param {any} agent
  * @returns {Set<string>}
  */
 export function currentToolsOf(ctx, agent) {
-  const tools = serviceOf(ctx, 'tools')
-  const names = new Set()
-  if (typeof tools?.definitions !== 'function') return names
+  return currentToolsetOf(ctx, agent).names
+}
+
+/**
+ * 求「这个作用域真的能 restrict 的名字」。
+ *
+ * 宿主 `view(scope).restrictableNames` 只包含从全局层与祖先层继承来的名字，
+ * **不含本作用域自己 register 的**。上一轮补挂进来的工具如果进了 deny 名单，
+ * `tools.restrict()` 会整体抛 `names unknown global tool`，一条都限制不上。
+ * 取不到 view（老宿主）时返回 null，调用方沿用旧行为。
+ *
+ * @param {any} tools
+ * @param {any} scope
+ * @returns {Set<string> | null}
+ */
+function restrictableOf(tools, scope) {
+  if (typeof tools?.view !== 'function') return null
   try {
-    const definitions = tools.definitions(agent)
-    if (definitions instanceof Map) {
-      for (const name of definitions.keys()) names.add(name)
-    } else if (definitions !== null && typeof definitions === 'object') {
-      for (const name of Object.keys(definitions)) names.add(name)
-    }
+    const names = tools.view(scope)?.restrictableNames
+    return names instanceof Set ? names : null
   } catch {
-    // 取不到就返回空集，调用方会退化为「只做提示词切换」
+    return null
   }
-  return names
 }
 
 /**
@@ -145,9 +221,10 @@ export function currentToolsOf(ctx, agent) {
  * @param {string} modeName
  * @param {readonly string[]} unavailable 本模式下已被卸载的工具
  * @param {readonly string[]} attached 本模式下额外挂载的工具
+ * @param {readonly { name: string, reason: string }[]} [attachFailed] 尝试补挂但失败的工具
  * @returns {string}
  */
-function buildPrompt(modeId, modeName, unavailable, attached) {
+function buildPrompt(modeId, modeName, unavailable, attached, attachFailed = []) {
   const lines = [
     `当前会话已被用户在运行期切换到 「${modeName}」 模式（id: ${modeId}）。`,
     '',
@@ -160,6 +237,10 @@ function buildPrompt(modeId, modeName, unavailable, attached) {
   }
   if (attached.length > 0) {
     lines.push(`- 以下工具为本模式新增挂载：${attached.join('、')}。`)
+  }
+  if (Array.isArray(attachFailed) && attachFailed.length > 0) {
+    lines.push(`- 以下工具属于本模式，但依赖它自己的私有服务、未能挂到本会话：${attachFailed.map(item => item?.name).filter(Boolean).join('、')}。`)
+    lines.push('- 需要这些工具时，请提示用户用 /migrate-session 以该模式重建会话。')
   }
   lines.push('')
   lines.push('这是运行期软切换：底层插件组合没有重新装配，因此若发现行为与预期不符，请以工具集与本文为准，并提示用户可回退。')
@@ -240,26 +321,43 @@ export async function switchMode(ctx, input) {
   await revertMemory(sessionId)
 
   const desired = await toolsetOfMode(ctx, modeId)
-  const present = currentToolsOf(ctx, agent)
+  const present = currentToolsetOf(ctx, agent).names
   const unavailable = [...present].filter(name => !desired.names.has(name)).sort()
   const missing = desired.names.size === 0
     ? []
     : [...desired.names].filter(name => !present.has(name)).sort()
 
+  const tools = serviceOf(ctx, 'tools')
+  // deny 只能点名「继承来的」工具：agent 作用域自己 register 的名字不在
+  // view(scope).restrictableNames 里，混进 deny 会让 restrict() 整体抛错、
+  // 一条都限制不上（上一轮补挂的工具就属于这一类）。
+  const restrictable = restrictableOf(tools, agent)
+  const unloadable = restrictable === null
+    ? unavailable
+    : unavailable.filter(name => restrictable.has(name))
+  const unloadSkipped = restrictable === null
+    ? []
+    : unavailable.filter(name => !restrictable.has(name))
+  if (unloadSkipped.length > 0) {
+    logger.debug(`以下工具由本作用域自行注册，无法用 restrict 卸载，跳过：${unloadSkipped.join(', ')}`)
+  }
+
   /** @type {string[]} */
   const attached = []
   /** @type {string[]} */
   const denied = []
+  /** @type {Array<{ name: string, reason: string }>} */
+  const attachFailed = []
   /** @type {Array<() => void>} */
   const disposers = []
   let scoped = false
 
   // ① 卸载：agent 作用域的限制会与 preset 层注册求交。
-  if (capabilities.scopedRestrict && unavailable.length > 0) {
+  if (capabilities.scopedRestrict && unloadable.length > 0) {
     try {
-      const dispose = agent.ctx.tools.restrict({ deny: unavailable })
+      const dispose = agent.ctx.tools.restrict({ deny: unloadable })
       disposers.push(typeof dispose === 'function' ? dispose : () => {})
-      denied.push(...unavailable)
+      denied.push(...unloadable)
       scoped = true
     } catch (error) {
       logger.warn(`作用域限制失败，退化为会话级 guard：${error instanceof Error ? error.message : String(error)}`)
@@ -267,17 +365,25 @@ export async function switchMode(ctx, input) {
   }
 
   // ② 挂载：目标模式有、当前没有的工具，用其定义在 agent 作用域补挂。
+  //    宿主把「没有 when」当作无条件可见，条件型工具必须把 when 一起带过去。
   if (capabilities.scopedRestrict && missing.length > 0) {
     for (const name of missing) {
       const definition = desired.definitions.get(name)
       if (definition === undefined) continue
+      const when = desired.whens.get(name)
       try {
-        const dispose = agent.ctx.tools.register(definition)
+        const dispose = when === undefined
+          ? agent.ctx.tools.register(definition)
+          : agent.ctx.tools.register(definition, { when })
         disposers.push(typeof dispose === 'function' ? dispose : () => {})
         attached.push(name)
         scoped = true
-      } catch {
-        // 该工具可能依赖目标模式的私有服务，挂不上就跳过；不影响其余工具
+      } catch (error) {
+        // 该工具可能依赖目标模式的私有服务，挂不上就记下来、继续挂其余工具
+        attachFailed.push({
+          name,
+          reason: error instanceof Error ? error.message : String(error),
+        })
       }
     }
   }
@@ -294,7 +400,7 @@ export async function switchMode(ctx, input) {
   const prompt = installPromptSwap(
     agent,
     sessionId,
-    () => buildPrompt(target.id, target.name, denied, attached),
+    () => buildPrompt(target.id, target.name, denied, attached, attachFailed),
   )
   disposers.push(prompt.dispose)
 
@@ -305,10 +411,11 @@ export async function switchMode(ctx, input) {
     at: Date.now(),
     denied,
     attached,
+    attachFailed,
     scoped,
   }
   active.set(sessionId, {
-    text: buildPrompt(target.id, target.name, denied, attached),
+    text: buildPrompt(target.id, target.name, denied, attached, attachFailed),
     drop: prompt.state.drop,
     dispose: () => {
       for (const dispose of disposers.reverse()) {
@@ -321,11 +428,20 @@ export async function switchMode(ctx, input) {
     },
   })
   await snapshot.put(record)
-  logger.info(`会话 ${sessionId} 软切换：${before ?? '(未知)'} → ${target.id}（deny ${denied.length} / attach ${attached.length}）`)
+  logger.info(
+    `会话 ${sessionId} 软切换：${before ?? '(未知)'} → ${target.id}`
+      + `（deny ${denied.length} / attach ${attached.length} / 挂载失败 ${attachFailed.length}）`,
+  )
 
   const notice = `已切换至「${target.name}」模式，工具集已变更。`
     + (denied.length > 0 ? `已卸载 ${denied.length} 个工具。` : '')
-    + (denied.length === 0 && attached.length === 0 ? '（该模式与当前工具集一致，仅提示词已调整。）' : '')
+    + (attached.length > 0 ? `已新增挂载 ${attached.length} 个工具。` : '')
+    + (attachFailed.length > 0
+      ? `有 ${attachFailed.length} 个工具挂载失败：${attachFailed.map(item => item.name).join('、')}。`
+      : '')
+    + (denied.length === 0 && attached.length === 0 && attachFailed.length === 0
+      ? '（该模式与当前工具集一致，仅提示词已调整。）'
+      : '')
     + '撤销请用 /switch-mode --revert。'
   return { ok: true, snapshot: record, notice }
 }
@@ -466,10 +582,10 @@ export async function restore(ctx, capabilities) {
       const prompt = installPromptSwap(
         gate.agent,
         record.sessionId,
-        () => buildPrompt(record.toMode, record.toMode, record.denied, record.attached),
+        () => buildPrompt(record.toMode, record.toMode, record.denied, record.attached, record.attachFailed),
       )
       active.set(record.sessionId, {
-        text: buildPrompt(record.toMode, record.toMode, record.denied, record.attached),
+        text: buildPrompt(record.toMode, record.toMode, record.denied, record.attached, record.attachFailed),
         drop: prompt.state.drop,
         dispose: prompt.dispose,
       })

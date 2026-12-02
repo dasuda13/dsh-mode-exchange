@@ -28,7 +28,9 @@ function makeServices(sinks) {
   const tools = {
     guard(fn) { sinks.guards.push(fn); return () => {} },
     restrict() { return () => {} },
-    definitions() { return new Map() },
+    // 宿主返回数组，不是 Map（见 scripts/smoke-switch.mjs 的回归说明）
+    definitions() { return [] },
+    view() { return { visible: new Map(), registrations: new Map(), restrictableNames: new Set() } },
     register() { return () => {} },
     get() { return undefined },
   }

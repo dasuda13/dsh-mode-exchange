@@ -94,6 +94,8 @@ const ZH = {
   'switch.snapshotAt': '切换时间',
   'switch.denied': '已拒绝的旧模式工具（{count} 个）：{names}',
   'switch.noneDenied': '没有需要拒绝的旧模式工具',
+  'switch.attached': '本模式新增挂载的工具（{count} 个）：{names}',
+  'switch.attachFailed': '有 {count} 个工具没能挂上本会话：{names}。它们依赖目标模式自己的私有服务，可在「迁移重建」里换成该模式的会话使用。',
   'switch.selectModeFirst': '请先选择目标模式',
   'switch.sameMode': '目标模式与当前模式相同',
   'switch.success': '已切换至「{mode}」模式，工具集已变更。',
@@ -276,6 +278,8 @@ const EN = {
   'switch.snapshotAt': 'Switched at',
   'switch.denied': 'Denied tools from the old mode ({count}): {names}',
   'switch.noneDenied': 'No old-mode tool needed denying',
+  'switch.attached': 'Tools mounted by this mode ({count}): {names}',
+  'switch.attachFailed': '{count} tool(s) could not be mounted here: {names}. They rely on private services of the target mode; open a session created in that mode instead.',
   'switch.selectModeFirst': 'Pick a target mode first',
   'switch.sameMode': 'The target mode is already active',
   'switch.success': 'Switched to "{mode}"; the tool set changed.',
@@ -2413,6 +2417,18 @@ function makePanel(React, deps) {
                 names: state.snapshot.denied.join(', '),
               }))
               : h('p', { className: 'dsh-me-hint' }, t('switch.noneDenied')),
+            state.snapshot.attached && state.snapshot.attached.length > 0
+              ? h('p', { className: 'dsh-me-hint' }, t('switch.attached', {
+                count: state.snapshot.attached.length,
+                names: state.snapshot.attached.join(', '),
+              }))
+              : null,
+            state.snapshot.attachFailed && state.snapshot.attachFailed.length > 0
+              ? h(Notice, { kind: 'warn' }, t('switch.attachFailed', {
+                count: state.snapshot.attachFailed.length,
+                names: state.snapshot.attachFailed.map(item => item.name).join(', '),
+              }))
+              : null,
           ),
         )
         : null,

@@ -557,6 +557,18 @@ export function makePanel(React, deps) {
                 names: state.snapshot.denied.join(', '),
               }))
               : h('p', { className: 'dsh-me-hint' }, t('switch.noneDenied')),
+            state.snapshot.attached && state.snapshot.attached.length > 0
+              ? h('p', { className: 'dsh-me-hint' }, t('switch.attached', {
+                count: state.snapshot.attached.length,
+                names: state.snapshot.attached.join(', '),
+              }))
+              : null,
+            state.snapshot.attachFailed && state.snapshot.attachFailed.length > 0
+              ? h(Notice, { kind: 'warn' }, t('switch.attachFailed', {
+                count: state.snapshot.attachFailed.length,
+                names: state.snapshot.attachFailed.map(item => item.name).join(', '),
+              }))
+              : null,
           ),
         )
         : null,
