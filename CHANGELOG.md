@@ -4,6 +4,41 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.12] - 2026-12-15
+
+### 修复
+- **适配 DSH 0.3.0-rc.2（工具服务 API 变更）**。DSH 0.3.0 移除了
+  `tools.definitions(scope)` 与 `tools.view(scope)`，插件此前靠它们读取工具集，
+  导致软切换读到的始终是空集：既不 restrict 也不 register，只剩提示词替换生效，
+  新版本下看起来「无法使用」。现在改用 `tools.getAll(scope)` 枚举可见工具、
+  `tools.names(scope).restrictable` 取可限制名单（旧宿主的 `definitions` / `view`
+  路径保留，自动回落）。
+- **读不到工具集时降级而非误伤**：接口缺失、抛错或返回不可识别时
+  `available=false`，只换提示词、不做任何 restrict/register，原因写进
+  `snapshot.warning`、命令输出、面板与提示词；不会把当前工具全当「多余」deny 掉。
+- **动态提供的工具不误卸载**：0.3.0 的 `names(scope).known` 里是目标预设按 Agent
+  动态提供的工具（如聊天模式的 `web_search` / `web_fetch`，以 agent 为 key 记可见性，
+  预设 scope 的 `getAll` 读不到）。它们记入 `potential`，不再被当成「目标没有」而卸载；
+  尚未就绪的如实记入 `attachFailed` 并提示用 `/migrate-session` 重建会话。
+- **PTC 目标 / 当前模式直接拒绝**：0.3.0 下 PtcToolRegistry 的 `getAll()` 只返回宿主保留的
+  `run_code`（原生工具藏在程序内 bindings），软切换改不了执行通道。目标或当前任一侧走 PTC
+  时在改动任何状态前就返回 `ok:false` 并指引 `/migrate-session --mode <目标 id>`，
+  已有的软切换快照保持原样。
+- `engines.dsh` 放宽为 `>=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0`
+  （用 asar 内真实 semver 验证：0.3.0-rc.2 起通过，0.4.0 预发布不再误入）。
+
+### 新增
+- **支持新版聊天模式（chat preset）**：模式枚举、面板下拉、右键菜单与设置页一直是运行时
+  `agentPresets.list()` 动态生成，聊天模式自然出现；本次补齐了它特有的动态联网工具与
+  无本地工具两条路径的正确处理（见上），smoke 用 chat 形状的 mock 断言。
+- `scripts/smoke-switch.mjs` 由 26 项扩到 81 项：新增 `makeModernToolLayer`（0.3.0 形状：
+  `getAll` / `names` / `restrict` / `register`，无 `definitions`/`view`）及用例 8–13d，
+  覆盖补挂、卸载、动态工具、PTC 双向拒绝、读取失败降级与快照往返。
+
+### 测试
+- `npm run smoke` 全绿（10 个 smoke 脚本；smoke-switch 81/81），`npm run build` 已重建
+  `src/client/bundle.js`。
+
 ## [0.1.11] - 2026-12-02
 
 ### 修复

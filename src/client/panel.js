@@ -569,6 +569,9 @@ export function makePanel(React, deps) {
                 names: state.snapshot.attachFailed.map(item => item.name).join(', '),
               }))
               : null,
+            state.snapshot.warning
+              ? h(Notice, { kind: 'warn' }, t('switch.warning', { reason: state.snapshot.warning }))
+              : null,
           ),
         )
         : null,

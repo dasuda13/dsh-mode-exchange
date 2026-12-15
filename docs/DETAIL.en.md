@@ -28,7 +28,19 @@ Within the current session's scope only, three things happen (all reversible):
    "present now, absent in target" tools from **both declarations and dispatch** — the model stops
    seeing them and calling them is refused. The restriction lives in the session's own scope layer.
 3. **Attach the new tools.** Tools "absent now, present in target" are registered into the session
-   scope with a `when` gate so they are visible only here.
+   scope (via `agent.ctx.tools.register()`; definitions come from `tools.getAll(scope)` on DSH 0.3.0,
+   while older hosts also carry a `when` gate).
+
+**DSH 0.3.0.** The host removed `tools.definitions(scope)` / `tools.view(scope)`: enumeration now
+uses `tools.getAll(scope)` and the restrictable names come from `tools.names(scope).restrictable`.
+The plugin supports both. If the tool set cannot be read (missing API / throws / target scope lists
+no tools at all), only the system prompt is swapped and a warning goes to `snapshot.warning`, the
+command output, the panel and the prompt — current tools are never denied by mistake. Tools a target
+preset offers dynamically per Agent (e.g. chat mode's `web_search` / `web_fetch`) are listed in
+`names(scope).known`, are never denied, and when not ready yet are reported in `attachFailed` with
+a pointer to `/migrate-session`. If either side runs through the PTC entry (`run_code` is the only
+`getAll()` result), the switch is refused with no state change and a pointer to
+`/migrate-session --mode <target id>`.
 
 A `tools.guard` is installed as a second line of defence. The pre-switch state is snapshotted to
 `<data dir>/state/switches.json`, so it survives a plugin rebuild (changing settings re-runs `apply`),
@@ -38,8 +50,7 @@ and `/switch-mode --revert` undoes everything.
 
 The plugin composition, the tool *executor* (native vs PTC `run_code` transport), subagents and
 teams do not change. If the target mode differs only in *which tools exist and how the prompt reads*,
-the soft switch is enough. If it differs in *how tools are executed*, only capability B delivers it.
-The panel and the command output always say so instead of pretending success.
+the soft switch is enough. If it differs in *how tools are executed*, the soft switch cannot do it — on 0.3.0 it is refused with a pointer to capability B instead of pretending success.
 
 ## B. The seven migration steps
 

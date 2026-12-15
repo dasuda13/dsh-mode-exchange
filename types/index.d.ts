@@ -65,6 +65,11 @@ export interface SwitchSnapshot {
   attachFailed?: { name: string; reason: string }[]
   /** 是否已成功注册到 agent scope（false 表示只做了提示词层的软切换）。 */
   scoped: boolean
+  /**
+   * 宿主读不到工具集 / 工具集为空 / PTC 双侧同通道等情况下，未能调整工具集的原因。
+   * 这时只替换了系统提示词，denied/attached 为空，需要向用户明示。
+   */
+  warning?: string
 }
 
 /** /switch-mode 的状态视图（侧栏面板与设置页共用）。 */

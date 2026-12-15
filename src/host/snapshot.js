@@ -49,6 +49,7 @@ export async function init(path) {
           .map(item => ({ name: item.name, reason: typeof item.reason === 'string' ? item.reason : '' }))
         : [],
       scoped: snapshot.scoped === true,
+      ...(typeof snapshot.warning === 'string' && snapshot.warning.length > 0 ? { warning: snapshot.warning } : {}),
     })
   }
 }

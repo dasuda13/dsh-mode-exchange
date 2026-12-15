@@ -72,8 +72,14 @@ DSH 的模式（Standard / PTC / Code / Research …）是会话启动那一刻�
     换成本插件生成的、描述目标模式（含其工具清单与工作方式）的 section；
   - **卸载旧工具**：`agent.ctx.tools.restrict({ deny })` 把「当前有、目标没有」的工具
     从**声明和派发两侧**一起去掉 —— 模型看不见，调用也会被拒；
-  - **补挂新工具**：`agent.ctx.tools.register()` + `when` 门控，把「目标有、当前没有」的工具
-    注册进会话作用域；
+  - **补挂新工具**：用目标预设在 0.3.0 下的 `tools.getAll(scope)`（旧宿主 `definitions`）读定义，
+    `agent.ctx.tools.register()` 把它注册进会话作用域（旧宿主额外带 `when` 门控）；
+  - **读不到工具集不误伤**：宿主接口缺失、抛错或目标作用域列不出任何工具时，只换提示词并在
+    命令输出 / 面板 / 快照 `warning` 里说明原因，不会把当前工具全当成多余的 deny；
+  - **目标预设按 Agent 动态提供的工具**（如聊天模式的 `web_search` / `web_fetch`）不会被误卸载，
+    没就绪的记入 `attachFailed` 并提示用 `/migrate-session` 重建；
+  - **PTC 目标 / 当前模式**：0.3.0 里 `run_code` 的 `getAll()` 只返回它自己，软切换不改执行通道，
+    遇到这类切换会直接拒绝并给出 `/migrate-session --mode <id>` 指引，原状态不动；
   - 另挂一道 `tools.guard` 兜底，防止绕开 schema 直接派发。
 - `/switch-mode --revert` —— 按入口快照整体回退。
 - `/switch-mode --list` —— 运行时枚举全部模式（**零硬编码**），标出当前、默认、装配失败的。
@@ -141,7 +147,7 @@ DSH 的模式（Standard / PTC / Code / Research …）是会话启动那一刻�
 
 ## 安装
 
-需要 DSH `>=0.2.2-rc.3 <0.3.0`、Node 22+。**没有 install 脚本，没有构建期依赖。**
+需要 DSH `>=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0`（0.3.0-rc.2 起用 `tools.getAll` / `tools.names` 新接口）、Node 22+。**没有 install 脚本，没有构建期依赖。**
 
 **从 npm 装（已发布时最简单）**：侧栏 **插件** → **添加插件** → 输入包名 `dsh-mode-exchange`，
 装完点「立即启用」即可。等价的工具调用：
@@ -172,26 +178,44 @@ plugin_manager({ action: "list_plugins" })   // 状态应为 active
 
 ## 使用示例
 
-### 例 1：把一个长会话切成 PTC
+### 例 1：把一个长会话切成聊天模式
 
 ```
 /switch-mode --list
-  → 可用模式（4 个）：
+  → 可用模式（5 个）：
     · standard (标准)（当前）
+    · chat (聊天) — 纯聊天：联网搜索/抓取 + 上下文压缩，不含本地工具
     · ptc (PTC)（运行时默认） — 通过单次代码执行工具驱动工作
     · code (代码)
     · research (研究)
 
-/switch-mode ptc
-  → 已切换至「PTC」模式，工具集已变更。
-    已卸载（目标模式不提供）：read_file、write_file、list_dir …
-    已补挂（目标模式新增）：run_code
-    注意：本次只做了提示词层切换，工具的**执行方式**没有改变；
-          要真正用上 PTC 的代码执行通道，请用 /migrate-session --mode ptc 重建会话。
+/switch-mode chat
+  → 已切换至「聊天」模式，工具集已变更。
+    已卸载 N 个工具（当前会话有、聊天模式没有的那些）。
+    已新增挂载 2 个工具（web_search、web_fetch）。
+    有 1 个工具挂载失败或未就绪（按模型提供方动态开放时）：
+    就绪时由宿主自行放开。
 
 /switch-mode --revert
   → 已回退到切换前的状态：standard 模式。
 ```
+
+> 聊天模式（DSH 0.3.0 新增的 `chat` preset）由宿主通过 `agentPresets.list()` 动态列出，
+> 插件不写死任何模式名：命令、侧栏下拉、右键菜单、设置页都会自动出现「聊天」。
+> 它的 `web_search` / `web_fetch` 是按 Agent 动态提供的工具：没就绪时软切换拿不到定义，
+> 会如实列进「挂载失败」并提示用 `/migrate-session --mode chat` 重建会话。
+
+### 例 1b：PTC 目标会被拒绝
+
+```
+/switch-mode ptc
+  → 「PTC」模式通过 PTC 程序入口 run_code 调用工具，工具集由执行通道单独装配；
+    运行期软切换换不了执行通道，无法真正切换。
+    请用 /migrate-session --mode ptc 以目标模式重建会话；本次未改动会话状态。
+```
+
+这就是「工具执行器不变」的硬边界：DSH 0.3.0 里 PTC 模式的 `getAll()` 只返回
+`run_code` 一个入口（原生工具藏在程序内的 bindings），软切换不冒充能改它。
 
 ### 例 2：把一个会话迁到 PTC，保留旧会话
 
@@ -232,7 +256,7 @@ plugin_manager({ action: "list_plugins" })   // 状态应为 active
 | | 真模式装配（新建会话） | 本插件软切换 |
 | --- | --- | --- |
 | 插件组合 | 按预设声明挂载 | **不变**，只改提示词与工具可见性 |
-| 工具执行器 | 由预设决定（native / PTC） | **不变** —— PTC 的 `run_code` 传输层不会因切换出现 |
+| 工具执行器 | 由预设决定（native / PTC） | **不变** —— PTC 的 `run_code` 传输层不会因切换出现；目标或当前是 PTC 时直接拒绝（0.3.0） |
 | 会话 ID | 新的 | 不变 |
 | 历史 | 复制过去 | 原地保留 |
 | 子代理 / 团队 | 按新预设 | 不变 |

@@ -126,7 +126,7 @@ function makeToolLayer(options = {}) {
 
 // ---------------------------------------------------------------- 假 ctx
 function makeCtx(layer, options = {}) {
-  const presets = [
+  const presets = options.presets ?? [
     { id: 'standard', name: 'Standard', description: '标准模式', isDefault: true },
     { id: 'ptc', name: 'PTC', description: 'PTC 模式' },
   ]
@@ -332,6 +332,426 @@ function makeCtx(layer, options = {}) {
     const back = snapshot.get('session-s7-00000007')
     check('attachFailed 能读回来', back?.attachFailed?.[0]?.name === 'ptc_private_tool', JSON.stringify(back?.attachFailed))
     check('attachFailed 的原因能读回来', back?.attachFailed?.[0]?.reason === '缺少 codec', JSON.stringify(back?.attachFailed?.[0]))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+// ================================================================ DSH 0.3.0-rc.2 形状的假宿主
+// 0.3.0 起 tools.definitions()/tools.view() 已移除，替代面是：
+//   · getAll(scope)               → ToolDefinition[]（scope 可以是 preset lease.key，也可以是 agent 对象）
+//   · names(scope)                → { restrictable: Set, known: Set }
+//       restrictable = 继承层（global + 祖先 preset）的名字，不含本作用域 own register 的
+//       known        = restrictable + own 层名字；include 进来的按 Agent 动态注册表
+//                      （AgentToolRegistry，如 tool-web 的 web_search/web_fetch）在无作用域
+//                      视图里列出名字，但只有对某个 Agent added 过才在 getAll(agent) 里出现。
+//   · restrict({ deny })          → 名字里有保留的 run_code 会整体抛错；返回 disposer
+//   · register(definition)        → 只收一个参数（旧 when 门控已不存在）；返回 disposer
+//   · 没有 view()、没有 when、没有 tools.guard（guard 由插件自己 installGuard 挂上）
+function makeModernToolLayer(options = {}) {
+  const globalTools = options.globalTools ?? [makeTool('read'), makeTool('write')]
+  const presetTools = options.presetTools ?? []
+  const targetTools = options.targetTools ?? []
+  const dynamic = options.dynamic ?? []
+  const targetIncludesDynamic = options.targetIncludesDynamic !== false
+  const targetKey = { layer: 'target-0.3.0' }
+  const ptcDef = makeTool('run_code')
+  const globalMap = new Map(globalTools.map(tool => [tool.name, tool]))
+  const presetMap = new Map(presetTools.map(tool => [tool.name, tool]))
+  const targetMap = new Map(targetTools.map(tool => [tool.name, tool]))
+  const dynamicMap = new Map(dynamic.map(item => [item.name, makeTool(item.name)]))
+  const dynamicVisible = new Set(dynamic.filter(item => item.visibleOnAgent !== false).map(item => item.name))
+  // 当前 Agent 自己 register 进来的（补挂）工具
+  const agentOwn = new Map()
+  // 每次 restrict 的一条记录（deny 名字数组）；dispose 时移除
+  const restrictions = []
+  const sinks = { restricted: [], registered: [], registerOptions: [] }
+  let currentIsPtc = options.currentIsPtc === true
+  let targetIsPtc = options.targetIsPtc === true
+  const tools = {
+    getAll(scope) {
+      if (options.getAllThrows === true) throw new Error('mock: no root registry')
+      if (options.badReturn === true) return undefined
+      if (scope === targetKey) {
+        if (targetIsPtc) return [ptcDef]
+        return [...new Map([...globalMap, ...targetMap]).values()]
+      }
+      if (currentIsPtc) return [ptcDef]
+      const visible = new Map()
+      for (const [name, def] of [...globalMap, ...presetMap]) visible.set(name, def)
+      for (const name of dynamicVisible) visible.set(name, dynamicMap.get(name))
+      for (const restriction of restrictions) for (const name of restriction.deny) visible.delete(name)
+      for (const [name, def] of agentOwn) visible.set(name, def)
+      return [...visible.values()]
+    },
+    names(scope) {
+      if (scope === targetKey) {
+        const restrictable = new Set(globalMap.keys())
+        const known = new Set([
+          ...restrictable,
+          ...targetMap.keys(),
+          ...(targetIncludesDynamic ? dynamicMap.keys() : []),
+        ])
+        return { restrictable, known }
+      }
+      const restrictable = new Set([...globalMap.keys(), ...presetMap.keys(), ...dynamicMap.keys()])
+      const known = new Set([...restrictable, ...agentOwn.keys()])
+      return { restrictable, known }
+    },
+    restrict(filter) {
+      if (filter?.allow === undefined && filter?.deny === undefined) throw new Error('tools.restrict() no-op')
+      const names = [...(filter?.allow ?? []), ...(filter?.deny ?? [])]
+      if (names.includes('run_code')) {
+        throw new Error('tools.restrict() cannot name reserved PTC program entry "run_code"; restrict the tools programs call instead')
+      }
+      const restrictable = tools.names(undefined).restrictable
+      const unknown = (filter?.allow ?? []).filter(name => !restrictable.has(name))
+      if (unknown.length > 0) throw new Error('tools.restrict() names unknown inherited tool "' + unknown[0] + '"')
+      const restriction = { deny: [...(filter?.deny ?? [])] }
+      restrictions.push(restriction)
+      sinks.restricted.push(restriction.deny)
+      return () => {
+        const index = restrictions.indexOf(restriction)
+        if (index >= 0) restrictions.splice(index, 1)
+      }
+    },
+    register(definition, ...rest) {
+      if (definition?.name === 'run_code') {
+        throw new Error('mock: 不能注册 Host 保留的工具名 run_code')
+      }
+      if (agentOwn.has(definition.name)) throw new Error('mock: 工具已注册 ' + definition.name)
+      sinks.registered.push(definition.name)
+      sinks.registerOptions.push(rest[0])
+      agentOwn.set(definition.name, definition)
+      return () => { agentOwn.delete(definition.name) }
+    },
+  }
+  return {
+    tools,
+    sinks,
+    targetKey,
+    agentOwn,
+    restrictions,
+    isPtc: (scope) => tools.getAll(scope).some(tool => tool.name === 'run_code'),
+    visibleNames: (scope = undefined) => tools.getAll(scope).map(tool => tool.name),
+    setTargetIsPtc(value) { targetIsPtc = value === true },
+    setCurrentIsPtc(value) { currentIsPtc = value === true },
+  }
+}
+
+// ---------------------------------------------------------------- 8. 0.3.0：getAll 读出目标 preset 的工具并补挂
+{
+  const layer = makeModernToolLayer({
+    presetTools: [makeTool('standard_only')],
+    targetTools: [makeTool('ptc_new_tool'), makeTool('ptc_second')],
+  })
+  const sessionId = 'session-m8-00000008'
+  const { ctx } = makeCtx(layer, { sessionId })
+  const desired = await switchMod.toolsetOfMode(ctx, 'ptc')
+  check('0.3.0 getAll：目标工具集可用', desired.available === true, desired.reason)
+  check('0.3.0 getAll：读出目标 preset 的新工具',
+    desired.names.has('ptc_new_tool') && desired.names.has('ptc_second') && desired.names.has('read'),
+    [...desired.names].join(','))
+  check('0.3.0 getAll：目标 preset 的 own 工具不被记成 potential',
+    desired.potential.size === 0, [...desired.potential].join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('0.3.0 软切换成功', result.ok === true, result.reason ?? '')
+  check('0.3.0 补挂了两个新工具',
+    result.ok && JSON.stringify(layer.sinks.registered.slice().sort()) === JSON.stringify(['ptc_new_tool', 'ptc_second']),
+    JSON.stringify(layer.sinks.registered))
+  check('0.3.0 register 只传定义本身（不再传 when 选项）',
+    layer.sinks.registerOptions.length === 2 && layer.sinks.registerOptions.every(item => item === undefined),
+    JSON.stringify(layer.sinks.registerOptions))
+  check('0.3.0 restrict 真卸载了 standard_only',
+    layer.sinks.restricted.length === 1 && layer.sinks.restricted[0].includes('standard_only'),
+    JSON.stringify(layer.sinks.restricted))
+  check('0.3.0 卸载后 standard_only 不可见、新工具可见',
+    !layer.visibleNames().includes('standard_only') && layer.visibleNames().includes('ptc_new_tool')
+      && layer.visibleNames().includes('ptc_second'),
+    layer.visibleNames().join(','))
+  check('0.3.0 没把已补挂的 own 工具再写进 deny',
+    result.ok && !result.snapshot.denied.includes('ptc_new_tool') && result.snapshot.attached.length === 2,
+    JSON.stringify(result.snapshot?.denied))
+  check('0.3.0 guard 兜底表登记 standard_only', guard.deniedNames(sessionId).includes('standard_only'),
+    JSON.stringify(guard.deniedNames(sessionId)))
+  const back = await switchMod.revertMode(ctx, { sessionId })
+  check('0.3.0 回退后恢复 standard_only、新工具消失',
+    back.ok === true && layer.visibleNames().includes('standard_only')
+      && !layer.visibleNames().includes('ptc_new_tool'),
+    layer.visibleNames().join(','))
+  check('0.3.0 回退后 guard 表清空', back.ok === true && guard.deniedNames(sessionId).length === 0,
+    JSON.stringify(guard.deniedNames(sessionId)))
+}
+
+// ---------------------------------------------------------------- 9. 0.3.0：chat 动态枚举 + 按 Agent 动态提供的工具不误 deny
+{
+  const layer = makeModernToolLayer({
+    presetTools: [makeTool('standard_only')],
+    targetTools: [],
+    dynamic: [{ name: 'web_search' }, { name: 'web_fetch' }],
+  })
+  const sessionId = 'session-m9-00000009'
+  const presets = [
+    { id: 'standard', name: 'Standard', description: '标准模式', isDefault: true },
+    { id: 'chat', name: '聊天', description: '对话模式', order: 2 },
+    { id: 'ptc', name: 'PTC', description: 'PTC 模式' },
+  ]
+  const { ctx } = makeCtx(layer, { sessionId, presets })
+  const state = await switchMod.switchState(ctx, sessionId, {}, capabilities)
+  check('chat 预设自然出现在模式列表里（无硬编码）',
+    state.modes.some(mode => mode.id === 'chat' && mode.name === '聊天'),
+    JSON.stringify(state.modes.map(mode => mode.id)))
+  const desired = await switchMod.toolsetOfMode(ctx, 'chat')
+  check('chat 工具集可用，静态部分只含 global',
+    desired.available === true && desired.names.has('read') && !desired.names.has('web_search'),
+    [...desired.names].join(','))
+  check('chat 的动态工具记在 potential 里', desired.potential.has('web_search') && desired.potential.has('web_fetch'),
+    [...desired.potential].join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'chat', capabilities })
+  check('切到 chat 成功且不降级', result.ok === true && !('warning' in result.snapshot),
+    result.reason ?? result.snapshot?.warning ?? '')
+  check('切到 chat 不把动态提供的 web 工具误 deny',
+    layer.sinks.restricted.every(list => !list.includes('web_search') && !list.includes('web_fetch'))
+      && result.ok && !result.snapshot.denied.includes('web_search') && !result.snapshot.denied.includes('web_fetch'),
+    JSON.stringify(layer.sinks.restricted))
+  check('切到 chat 后 standard_only 被卸载', result.ok && result.snapshot.denied.includes('standard_only')
+    && !layer.visibleNames().includes('standard_only'), layer.visibleNames().join(','))
+  check('切到 chat 后 web 工具仍可见，也未尝试 register 它们',
+    layer.visibleNames().includes('web_search') && layer.visibleNames().includes('web_fetch')
+      && !layer.sinks.registered.includes('web_search'),
+    layer.visibleNames().join(','))
+  check('chat 切换没有 attachFailed 噪声', result.ok && result.snapshot.attachFailed.length === 0
+    && result.snapshot.attached.length === 0, JSON.stringify(result.snapshot?.attachFailed))
+}
+
+// ---------------------------------------------------------------- 10. chat 的动态工具尚未就绪：如实报告，不假装已挂
+{
+  const layer = makeModernToolLayer({
+    presetTools: [makeTool('fs_read')],
+    targetTools: [],
+    dynamic: [{ name: 'web_search', visibleOnAgent: false }, { name: 'web_fetch', visibleOnAgent: false }],
+  })
+  const sessionId = 'session-m10-00000010'
+  const { ctx } = makeCtx(layer, { sessionId })
+  check('动态工具未就绪时 getAll(agent) 里确实没有 web_*',
+    !layer.visibleNames().includes('web_search') && !layer.visibleNames().includes('web_fetch'),
+    layer.visibleNames().join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('动态工具未就绪时切换仍成功', result.ok === true, result.reason ?? '')
+  const failed = result.ok ? result.snapshot.attachFailed.map(item => item.name).sort() : []
+  check('未就绪的动态工具进 attachFailed（不静默、也不 deny）',
+    JSON.stringify(failed) === JSON.stringify(['web_fetch', 'web_search']), JSON.stringify(failed))
+  check('未就绪时 attached 为空、denied 只有 fs_read',
+    result.ok && result.snapshot.attached.length === 0
+      && JSON.stringify(result.snapshot.denied) === JSON.stringify(['fs_read']),
+    result.ok ? JSON.stringify(result.snapshot) : '')
+  check('attachFailed 带的原因指向 /migrate-session 重建',
+    result.ok && result.snapshot.attachFailed.every(item => item.reason.includes('/migrate-session')),
+    result.ok ? result.snapshot.attachFailed[0]?.reason ?? '' : '')
+  check('notice 如实说挂载失败并点名工具',
+    result.ok && result.notice.includes('挂载失败') && result.notice.includes('web_search')
+      && result.notice.includes('web_fetch'), result.ok ? result.notice : '')
+}
+
+// ---------------------------------------------------------------- 11. chat → 静态模式：动态工具不在目标工具集里就不再可用
+{
+  const layer = makeModernToolLayer({
+    presetTools: [],
+    targetTools: [makeTool('standard_only'), makeTool('fs_read')],
+    dynamic: [{ name: 'web_search' }, { name: 'web_fetch' }],
+    // 目标预设不挂 tool-web：它的 known 里也就不含 web_*
+    targetIncludesDynamic: false,
+  })
+  const sessionId = 'session-m11-00000011'
+  const { ctx } = makeCtx(layer, { sessionId })
+  check('前提：当前会话能看到 web 动态工具',
+    layer.visibleNames().includes('web_search') && layer.visibleNames().includes('web_fetch'),
+    layer.visibleNames().join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('chat→静态：切成功', result.ok === true, result.reason ?? '')
+  check('chat→静态：补挂两个目标工具',
+    result.ok && JSON.stringify(result.snapshot.attached.slice().sort()) === JSON.stringify(['fs_read', 'standard_only']),
+    result.ok ? JSON.stringify(result.snapshot.attached) : '')
+  check('chat→静态：目标不含动态工具则卸载 web_*',
+    result.ok && JSON.stringify(result.snapshot.denied.slice().sort()) === JSON.stringify(['web_fetch', 'web_search'])
+      && !layer.visibleNames().includes('web_search') && !layer.visibleNames().includes('web_fetch'),
+    result.ok ? JSON.stringify(result.snapshot.denied) : '')
+}
+
+// ---------------------------------------------------------------- 11b. chat → minimal（目标预设不含 web）：dynamic 仍在 known 里但不该被保护
+{
+  const layer = makeModernToolLayer({
+    presetTools: [],
+    targetTools: [makeTool('fs_read')],
+    dynamic: [{ name: 'web_search' }, { name: 'web_fetch' }],
+    targetIncludesDynamic: false,
+  })
+  const sessionId = 'session-m11b-00000011'
+  const { ctx } = makeCtx(layer, { sessionId })
+  const desired = await switchMod.toolsetOfMode(ctx, 'ptc')
+  check('目标 known 不含动态名字时 potential 为空', desired.available === true && desired.potential.size === 0,
+    [...desired.potential].join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('chat→不含 web 的静态预设：卸载 web_* 并补挂 fs_read',
+    result.ok && JSON.stringify(result.snapshot.denied.slice().sort()) === JSON.stringify(['web_fetch', 'web_search'])
+      && JSON.stringify(result.snapshot.attached) === JSON.stringify(['fs_read'])
+      && !layer.visibleNames().includes('web_search') && !layer.visibleNames().includes('web_fetch'),
+    result.ok ? JSON.stringify(result.snapshot) : (result.reason ?? ''))
+}
+
+// ---------------------------------------------------------------- 12. 涉及 PTC 根的软切换：明确拒绝，不动状态
+{
+  const sessionId = 'session-m12-00000012'
+  const layer = makeModernToolLayer({
+    presetTools: [makeTool('standard_only')],
+    targetTools: [],
+    targetIsPtc: true,
+  })
+  const { ctx } = makeCtx(layer, { sessionId })
+  const desired = await switchMod.toolsetOfMode(ctx, 'ptc')
+  check('0.3.0：PTC 目标作用域 getAll 只返回 run_code',
+    desired.available === true && desired.names.size === 1 && desired.names.has('run_code'),
+    [...desired.names].join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('native→PTC 被拒绝并说明原因',
+    result.ok === false && result.reason.includes('run_code') && result.reason.includes('/migrate-session --mode ptc'),
+    result.ok ? '意外成功：' + JSON.stringify(result.snapshot) : result.reason)
+  check('native→PTC 被拒时不 restrict/register/写快照',
+    layer.sinks.restricted.length === 0 && layer.sinks.registered.length === 0 && snapshot.get(sessionId) === undefined,
+    JSON.stringify(layer.sinks))
+}
+
+// ---------------------------------------------------------------- 12b. 当前是 PTC 根：切去原生模式同样被拒
+{
+  const sessionId = 'session-m12b-00000012'
+  const layer = makeModernToolLayer({
+    presetTools: [makeTool('standard_only')],
+    targetTools: [makeTool('standard_only')],
+    currentIsPtc: true,
+  })
+  const { ctx } = makeCtx(layer, { sessionId })
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'standard', capabilities })
+  check('PTC→native 被拒绝并给出 migrate 指引',
+    result.ok === false && result.reason.includes('/migrate-session --mode standard') && result.reason.includes('run_code'),
+    result.ok ? '意外成功：' + JSON.stringify(result.snapshot) : result.reason)
+  check('PTC→native 被拒时不 restrict/register/写快照',
+    layer.sinks.restricted.length === 0 && layer.sinks.registered.length === 0 && snapshot.get(sessionId) === undefined,
+    JSON.stringify(layer.sinks))
+}
+
+// ---------------------------------------------------------------- 12c. 已有软切换状态时被拒：原有状态必须原样保留
+{
+  const sessionId = 'session-m12c-00000012'
+  const layer = makeModernToolLayer({
+    presetTools: [makeTool('standard_only')],
+    targetTools: [makeTool('ptc_new_tool')],
+  })
+  const { ctx } = makeCtx(layer, { sessionId })
+  const first = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('前提：先完成一次普通软切换', first.ok === true, first.reason ?? '')
+  const beforeRecord = JSON.stringify(snapshot.get(sessionId))
+  const beforeVisible = layer.visibleNames().join(',')
+  const beforeSinks = JSON.stringify(layer.sinks)
+  layer.setTargetIsPtc(true)
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('先软切换过 → 再切 PTC 被拒', result.ok === false, result.ok ? '意外成功' : result.reason)
+  check('被拒后原快照原样保留',
+    JSON.stringify(snapshot.get(sessionId)) === beforeRecord,
+    JSON.stringify(snapshot.get(sessionId)))
+  check('被拒后已有挂载/卸载未被动过',
+    layer.visibleNames().join(',') === beforeVisible && JSON.stringify(layer.sinks) === beforeSinks
+      && guard.deniedNames(sessionId).includes('standard_only'),
+    beforeVisible + ' → ' + layer.visibleNames().join(','))
+  await switchMod.revertMode(ctx, { sessionId })
+}
+
+// ---------------------------------------------------------------- 13. 宿主读不到工具集：降级为只换提示词，绝不误 deny
+{
+  const sessionId = 'session-m13-00000013'
+  const layer = makeModernToolLayer({ getAllThrows: true })
+  const { ctx } = makeCtx(layer, { sessionId })
+  const desired = await switchMod.toolsetOfMode(ctx, 'ptc')
+  check('getAll 抛错 → 目标工具集 available=false 且带原因',
+    desired.available === false && desired.reason.includes('no root registry'), desired.reason)
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('读不到工具集时切换仍 ok（只换提示词）', result.ok === true, result.reason ?? '')
+  check('降级快照写入了 warning 且来自读取失败原因',
+    result.ok && typeof result.snapshot.warning === 'string' && result.snapshot.warning.includes('no root registry'),
+    result.ok ? String(result.snapshot.warning) : '')
+  check('降级时不 restrict、不 register',
+    layer.sinks.restricted.length === 0 && layer.sinks.registered.length === 0,
+    JSON.stringify(layer.sinks))
+  check('降级时 denied/attached/attachFailed 为空、scoped=false',
+    result.ok && result.snapshot.denied.length === 0 && result.snapshot.attached.length === 0
+      && result.snapshot.attachFailed.length === 0 && result.snapshot.scoped === false,
+    result.ok ? JSON.stringify(result.snapshot) : '')
+  check('降级 notice 讲清工具集没有变更并指向 /migrate-session',
+    result.ok && result.notice.includes('工具集没有变更') && result.notice.includes('/migrate-session --mode ptc')
+      && result.notice.includes('/switch-mode --revert'),
+    result.ok ? result.notice : '')
+  check('降级时 guard 表为空（没有误卸载）', guard.deniedNames(sessionId).length === 0,
+    JSON.stringify(guard.deniedNames(sessionId)))
+  check('降级后可正常回退', (await switchMod.revertMode(ctx, { sessionId })).ok === true)
+}
+
+// ---------------------------------------------------------------- 13b. getAll 返回无法识别的形状 → 同样降级
+{
+  const sessionId = 'session-m13b-00000013'
+  const layer = makeModernToolLayer({ badReturn: true })
+  const { ctx } = makeCtx(layer, { sessionId })
+  const desired = await switchMod.toolsetOfMode(ctx, 'ptc')
+  check('getAll 返回 undefined → available=false 且原因说明格式不可识别',
+    desired.available === false && desired.reason.includes('不可识别'), desired.reason)
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('格式不可识别时也只换提示词、不误 deny/register',
+    result.ok === true && typeof result.snapshot.warning === 'string'
+      && layer.sinks.restricted.length === 0 && layer.sinks.registered.length === 0
+      && result.snapshot.denied.length === 0,
+    result.ok ? String(result.snapshot.warning) : (result.reason ?? ''))
+  await switchMod.revertMode(ctx, { sessionId })
+}
+
+// ---------------------------------------------------------------- 13c. 0.3.0 宿主上既不提供 getAll 也不提供 definitions → 降级
+{
+  const sessionId = 'session-m13c-00000013'
+  const layer = makeModernToolLayer({})
+  delete layer.tools.getAll
+  const { ctx } = makeCtx(layer, { sessionId })
+  const desired = await switchMod.toolsetOfMode(ctx, 'ptc')
+  check('没有任何工具枚举接口 → available=false、原因含 getAll/definitions',
+    desired.available === false && desired.reason.includes('getAll/definitions'), desired.reason)
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
+  check('没有枚举接口时只换提示词并给 warning',
+    result.ok === true && typeof result.snapshot.warning === 'string'
+      && result.snapshot.warning.includes('getAll/definitions')
+      && layer.sinks.restricted.length === 0 && layer.sinks.registered.length === 0,
+    result.ok ? String(result.snapshot.warning) : (result.reason ?? ''))
+  await switchMod.revertMode(ctx, { sessionId })
+}
+
+// ---------------------------------------------------------------- 13d. 0.3.0 warning 快照落盘往返
+{
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-me-switch-'))
+  try {
+    const file = join(dir, 'state', 'switches.json')
+    await snapshot.init(file)
+    await snapshot.put({
+      sessionId: 'session-m13d-00000013',
+      fromMode: 'standard',
+      toMode: 'chat',
+      at: 1,
+      denied: [],
+      attached: [],
+      attachFailed: [],
+      scoped: false,
+      warning: '读取模式「chat」的工具集失败：mock: no root registry',
+    })
+    const raw = await readFile(file, 'utf8')
+    check('warning 写进了 switches.json', raw.includes('no root registry'), raw.slice(0, 120))
+    await snapshot.init(file)
+    const back = snapshot.get('session-m13d-00000013')
+    check('warning 能读回来', back?.warning === '读取模式「chat」的工具集失败：mock: no root registry',
+      JSON.stringify(back?.warning))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
