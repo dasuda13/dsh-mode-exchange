@@ -4,6 +4,27 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.13] - 2026-12-18
+
+### 修复
+- **适配 DSH 0.3.0-rc.3（受限 root 的 chat 预设）**。rc.3 的 chat 预设改用
+  `@deepseek-ai/dsh-tool-registry-native` 的 allow 名单（`web_search`、`web_fetch`）裁剪 root：
+  `tools.getAll(chatScope)` 只剩 allow 名单内的同名工具，而 `tools.names(chatScope).known`
+  仍包含全部继承的静态工具（read/write/bash/cua 等）。旧版 `collectToolset` 把这些不在 getAll
+  里的 known 名字全部记入 `potential`，于是软切换到 chat 时把 read/write/bash/cua 当作
+  「可能由 Agent 动态提供」而全部保留，一个静态工具也卸不掉，实际工具集仍是标准模式。
+  现在用 `tools.visible(scope)` 区分「layers 里可见但被 root allow 挡掉」（属目标不要的静态工具，
+  照常 deny）与「layers 里本来就不可见、只出现在 known」（按 Agent include 的动态工具，留在
+  `potential`）。宿主没有 `visible()` 时保持 0.1.12 的旧行为。
+
+### 测试
+- `scripts/smoke-switch.mjs` 扩展 `makeModernToolLayer`（模拟 rc.3 root allow 裁剪与 `visible()`），
+  新增 29 项 rc.3 回归用例（共 110 项）：静态受限 root、AgentToolRegistry 动态 chat、动态未就绪、
+  无 `visible()` 的旧宿主回落。
+- 用从 0.3.0-rc.3 app.asar 抽出的真实 `dsh-tools` ToolsService + Native root + AgentToolRegistry
+  做端到端验证：切到 chat 后只保留就绪的 web_search/web_fetch，静态工具全部卸载，回退与重复切换均正确。
+- `npm run smoke` 全绿（10 个脚本，smoke-switch 110/110）。
+
 ## [0.1.12] - 2026-12-15
 
 ### 修复

@@ -141,12 +141,39 @@ function collectToolset(tools, scope) {
   // 继承层（global/祖先）的名字，其中 include 进来的注册表按无作用域视图列出（含动态工具名）。
   // 没列进 getAll 的 known 名字记到 potential：它们只是此刻没对目标 scope 放开，
   // 不能因此把当前会话里已经可见的同名工具当成多余去 deny。老宿主没有 names → 空集。
+  // 但 0.3.0-rc.3 的 chat 预设用 root 的 allow 名单（web_search / web_fetch）做裁剪：
+  // 被 allow 挡掉的名字在 layers 里仍然可见（tools.visible(scope) 能读到），只是不进 getAll。
+  // 这类名字是目标预设明确不要的静态工具，不能当作 potential 留下来，否则切到 chat 时
+  // read / write / bash 等一个都卸不掉。只有 layers 里本来就看不见、仅出现在 known 里的名字
+  // 才是可能由 Agent 动态提供的工具；宿主没有 visible() 时退回旧行为。
+  let layerVisible = null
+  if (typeof tools.visible === 'function') {
+    try {
+      const view = tools.visible(scope)
+      const names = new Set()
+      if (view instanceof Map) {
+        for (const [key, definition] of view.entries()) {
+          const name = typeof key === 'string' ? key : definition?.name
+          if (typeof name === 'string' && name.length > 0) names.add(name)
+        }
+      } else if (Array.isArray(view)) {
+        for (const definition of view) {
+          if (typeof definition?.name === 'string' && definition.name.length > 0) names.add(definition.name)
+        }
+      } else if (view !== null && typeof view === 'object') {
+        for (const key of Object.keys(view)) if (key.length > 0) names.add(key)
+      }
+      layerVisible = names
+    } catch {
+      layerVisible = null
+    }
+  }
   if (typeof tools.names === 'function') {
     try {
       const known = tools.names(scope)?.known
       if (known instanceof Set || Array.isArray(known)) {
         for (const name of known) {
-          if (typeof name === 'string' && name.length > 0 && !result.names.has(name)) result.potential.add(name)
+          if (typeof name === 'string' && name.length > 0 && !result.names.has(name) && !layerVisible?.has(name)) result.potential.add(name)
         }
       }
     } catch {

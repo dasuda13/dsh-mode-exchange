@@ -354,6 +354,9 @@ function makeModernToolLayer(options = {}) {
   const targetTools = options.targetTools ?? []
   const dynamic = options.dynamic ?? []
   const targetIncludesDynamic = options.targetIncludesDynamic !== false
+  // DSH 0.3.0-rc.3 的 chat 预设用 dsh-tool-registry-native 的 allow 名单裁剪 root：
+  // 这里模拟的是 root.getAll(scope) 的结果，不是 layers 本身的可见性（见下方 visible()）。
+  const rootAllow = Array.isArray(options.rootAllow) ? new Set(options.rootAllow) : null
   const targetKey = { layer: 'target-0.3.0' }
   const ptcDef = makeTool('run_code')
   const globalMap = new Map(globalTools.map(tool => [tool.name, tool]))
@@ -374,7 +377,8 @@ function makeModernToolLayer(options = {}) {
       if (options.badReturn === true) return undefined
       if (scope === targetKey) {
         if (targetIsPtc) return [ptcDef]
-        return [...new Map([...globalMap, ...targetMap]).values()]
+        const listed = [...new Map([...globalMap, ...targetMap]).values()]
+        return rootAllow === null ? listed : listed.filter(tool => rootAllow.has(tool.name))
       }
       if (currentIsPtc) return [ptcDef]
       const visible = new Map()
@@ -383,6 +387,18 @@ function makeModernToolLayer(options = {}) {
       for (const restriction of restrictions) for (const name of restriction.deny) visible.delete(name)
       for (const [name, def] of agentOwn) visible.set(name, def)
       return [...visible.values()]
+    },
+    // 0.3.0 的 layer 级可见视图：只列 preset/global 层里注册的名字（含被 root allow 挡掉的），
+    // 不含 AgentToolRegistry 这类按 Agent 动态提供的名字。rc.3 的 chat 预设里
+    // visible(lease.key) 是 read/write/bash/cua，而 getAll(lease.key) 只剩 allow 名单内的工具。
+    visible(scope) {
+      if (options.visibleThrows === true) throw new Error('mock: visible unavailable')
+      if (scope === targetKey) return new Map([...globalMap, ...targetMap])
+      const visible = new Map()
+      for (const [name, def] of [...globalMap, ...presetMap]) visible.set(name, def)
+      for (const restriction of restrictions) for (const name of restriction.deny) visible.delete(name)
+      for (const [name, def] of agentOwn) visible.set(name, def)
+      return visible
     },
     names(scope) {
       if (scope === targetKey) {
@@ -755,6 +771,168 @@ function makeModernToolLayer(options = {}) {
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+}
+
+// ================================================================ DSH 0.3.0-rc.3：chat 预设用 root allow 裁剪
+// rc.3 的 chat.patch.yml 挂上 @deepseek-ai/dsh-tool-registry-native，allow=[web_search, web_fetch]。
+// 它只过滤 root.getAll(scope)，不会从 layers 里删掉继承工具：tools.visible(leaseKey) 仍能读到
+// read/write/bash/cua，names(leaseKey).known 也仍含这些名字。旧 collectToolset 把 known 里
+// 不在 getAll 的名字全当 potential，于是切到 chat 时这些工具一个也卸不掉。
+const rc3Presets = [
+  { id: 'standard', name: 'Standard', description: '标准模式', isDefault: true },
+  { id: 'chat', name: '聊天', description: '对话模式', order: 2 },
+  { id: 'ptc', name: 'PTC', description: 'PTC 模式' },
+]
+
+// ---------------------------------------------------------------- 14. rc.3 静态 web 工具 + 受限 root
+{
+  const layer = makeModernToolLayer({
+    globalTools: [makeTool('read'), makeTool('write'), makeTool('bash'), makeTool('cua')],
+    presetTools: [makeTool('standard_only')],
+    targetTools: [makeTool('web_search'), makeTool('web_fetch')],
+    rootAllow: ['web_search', 'web_fetch'],
+  })
+  const sessionId = 'session-m14-00000014'
+  const { ctx } = makeCtx(layer, { sessionId, presets: rc3Presets })
+  check('rc.3 mock 前提：getAll(chat) 被 allow 裁剪到只剩 web_search/web_fetch',
+    JSON.stringify(layer.tools.getAll(layer.targetKey).map(tool => tool.name).sort()) === JSON.stringify(['web_fetch', 'web_search']),
+    layer.tools.getAll(layer.targetKey).map(tool => tool.name).join(','))
+  check('rc.3 mock 前提：visible(chat) 仍能读到 layers 里被 allow 挡掉的继承工具',
+    ['read', 'write', 'bash', 'cua'].every(name => layer.tools.visible(layer.targetKey).has(name))
+      && layer.tools.visible(layer.targetKey).has('web_search'),
+    [...layer.tools.visible(layer.targetKey).keys()].join(','))
+  const desired = await switchMod.toolsetOfMode(ctx, 'chat')
+  check('rc.3 静态受限 root：目标 names 只保留 allow 名单内的工具',
+    desired.available === true && JSON.stringify([...desired.names].sort()) === JSON.stringify(['web_fetch', 'web_search']),
+    [...desired.names].join(','))
+  check('rc.3 静态受限 root：被 allow 挡掉的静态继承工具不再进 potential',
+    desired.potential.size === 0, [...desired.potential].join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'chat', capabilities })
+  check('rc.3 静态受限 root：切到 chat 成功且不降级', result.ok === true && !('warning' in result.snapshot),
+    result.ok ? String(result.snapshot.warning ?? '') : result.reason)
+  check('rc.3 静态受限 root：read/write/bash/cua 和原标准模式工具全部计入 deny',
+    result.ok && JSON.stringify(result.snapshot.denied.slice().sort()) === JSON.stringify(['bash', 'cua', 'read', 'standard_only', 'write']),
+    result.ok ? JSON.stringify(result.snapshot.denied) : '')
+  check('rc.3 静态受限 root：补挂 allow 名单内的两个 web 工具',
+    result.ok && JSON.stringify(result.snapshot.attached.slice().sort()) === JSON.stringify(['web_fetch', 'web_search'])
+      && result.snapshot.attachFailed.length === 0,
+    result.ok ? JSON.stringify({ attached: result.snapshot.attached, failed: result.snapshot.attachFailed }) : '')
+  check('rc.3 静态受限 root：切换后可见工具只剩 web_search/web_fetch',
+    JSON.stringify(layer.visibleNames().slice().sort()) === JSON.stringify(['web_fetch', 'web_search']),
+    layer.visibleNames().join(','))
+  check('rc.3 静态受限 root：guard 兜底表登记了真实卸载的工具',
+    JSON.stringify(guard.deniedNames(sessionId).slice().sort()) === JSON.stringify(['bash', 'cua', 'read', 'standard_only', 'write']),
+    JSON.stringify(guard.deniedNames(sessionId)))
+  const back = await switchMod.revertMode(ctx, { sessionId })
+  check('rc.3 静态受限 root：回退后原工具全部恢复、web 工具移除',
+    back.ok === true
+      && JSON.stringify(layer.visibleNames().slice().sort()) === JSON.stringify(['bash', 'cua', 'read', 'standard_only', 'write']),
+    layer.visibleNames().join(','))
+  check('rc.3 静态受限 root：回退后 guard 表清空', back.ok === true && guard.deniedNames(sessionId).length === 0,
+    JSON.stringify(guard.deniedNames(sessionId)))
+}
+
+// ---------------------------------------------------------------- 15. rc.3 真实形态：chat 只 allow 按 Agent 动态提供的 web 工具
+// 对应 .verify/rc3-runtime/harness4.mjs 的真实行为：web 工具在 AgentToolRegistry 里，不是静态层注册；
+// getAll(chatLeaseKey)=[]，visible(chatLeaseKey)=[read,write,bash,cua]，known 里还有 web_search/web_fetch。
+{
+  const layer = makeModernToolLayer({
+    globalTools: [makeTool('read'), makeTool('write'), makeTool('bash'), makeTool('cua')],
+    presetTools: [makeTool('standard_only')],
+    targetTools: [],
+    dynamic: [{ name: 'web_search' }, { name: 'web_fetch' }],
+    rootAllow: ['web_search', 'web_fetch'],
+  })
+  const sessionId = 'session-m15-00000015'
+  const { ctx } = makeCtx(layer, { sessionId, presets: rc3Presets })
+  check('rc.3 动态前提：getAll(chat) 为空、visible(chat) 只有静态继承工具、known 含动态 web 名',
+    layer.tools.getAll(layer.targetKey).length === 0
+      && JSON.stringify([...layer.tools.visible(layer.targetKey).keys()].sort()) === JSON.stringify(['bash', 'cua', 'read', 'write'])
+      && ['web_search', 'web_fetch'].every(name => layer.tools.names(layer.targetKey).known.has(name)),
+    JSON.stringify({ listed: layer.tools.getAll(layer.targetKey).map(tool => tool.name), known: [...layer.tools.names(layer.targetKey).known] }))
+  const desired = await switchMod.toolsetOfMode(ctx, 'chat')
+  check('rc.3 动态 chat：desired.available=true 但静态 names 为空（不误判为读不到工具集）',
+    desired.available === true && desired.names.size === 0,
+    [...desired.names].join(','))
+  check('rc.3 动态 chat：potential 只含按 Agent 动态提供的 web_search/web_fetch',
+    JSON.stringify([...desired.potential].sort()) === JSON.stringify(['web_fetch', 'web_search']),
+    [...desired.potential].join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'chat', capabilities })
+  check('rc.3 动态 chat：切到 chat 成功且不降级为仅提示词',
+    result.ok === true && !('warning' in result.snapshot),
+    result.ok ? String(result.snapshot.warning ?? '') : result.reason)
+  check('rc.3 动态 chat：静态继承工具与原 standard_only 全部被卸载',
+    result.ok && JSON.stringify(result.snapshot.denied.slice().sort()) === JSON.stringify(['bash', 'cua', 'read', 'standard_only', 'write']),
+    result.ok ? JSON.stringify(result.snapshot.denied) : '')
+  check('rc.3 动态 chat：不把动态 web 工具写进 deny/restrict',
+    result.ok && !result.snapshot.denied.includes('web_search') && !result.snapshot.denied.includes('web_fetch')
+      && layer.sinks.restricted.every(list => !list.includes('web_search') && !list.includes('web_fetch')),
+    JSON.stringify(layer.sinks.restricted))
+  check('rc.3 动态 chat：web 工具仍可见，也不尝试 register 它们',
+    layer.visibleNames().includes('web_search') && layer.visibleNames().includes('web_fetch')
+      && layer.sinks.registered.length === 0 && result.ok && result.snapshot.attachFailed.length === 0,
+    JSON.stringify({ visible: layer.visibleNames(), registered: layer.sinks.registered }))
+  check('rc.3 动态 chat：切换后静态工具已不可见',
+    ['read', 'write', 'bash', 'cua', 'standard_only'].every(name => !layer.visibleNames().includes(name)),
+    layer.visibleNames().join(','))
+  const back = await switchMod.revertMode(ctx, { sessionId })
+  check('rc.3 动态 chat：回退后静态工具恢复、web 动态工具仍在',
+    back.ok === true && ['read', 'write', 'bash', 'cua', 'standard_only', 'web_search', 'web_fetch'].every(name => layer.visibleNames().includes(name)),
+    layer.visibleNames().join(','))
+  check('rc.3 动态 chat：回退后 guard 表清空', back.ok === true && guard.deniedNames(sessionId).length === 0,
+    JSON.stringify(guard.deniedNames(sessionId)))
+}
+
+// ---------------------------------------------------------------- 16. rc.3 动态 chat 工具尚未就绪：静态工具照常收紧，web 工具如实报未挂载
+{
+  const layer = makeModernToolLayer({
+    globalTools: [makeTool('read'), makeTool('write'), makeTool('bash'), makeTool('cua')],
+    presetTools: [makeTool('standard_only')],
+    targetTools: [],
+    dynamic: [{ name: 'web_search', visibleOnAgent: false }, { name: 'web_fetch', visibleOnAgent: false }],
+    rootAllow: ['web_search', 'web_fetch'],
+  })
+  const sessionId = 'session-m16-00000016'
+  const { ctx } = makeCtx(layer, { sessionId, presets: rc3Presets })
+  const desired = await switchMod.toolsetOfMode(ctx, 'chat')
+  check('rc.3 动态未就绪：potential 仍只含 web_search/web_fetch',
+    desired.available === true && JSON.stringify([...desired.potential].sort()) === JSON.stringify(['web_fetch', 'web_search']),
+    [...desired.potential].join(','))
+  const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'chat', capabilities })
+  check('rc.3 动态未就绪：切换成功且不降级', result.ok === true && !('warning' in result.snapshot),
+    result.ok ? String(result.snapshot.warning ?? '') : result.reason)
+  check('rc.3 动态未就绪：静态工具被卸载、web 工具未假装挂载',
+    result.ok && JSON.stringify(result.snapshot.denied.slice().sort()) === JSON.stringify(['bash', 'cua', 'read', 'standard_only', 'write'])
+      && result.snapshot.attached.length === 0 && layer.sinks.registered.length === 0,
+    result.ok ? JSON.stringify({ denied: result.snapshot.denied, attached: result.snapshot.attached }) : '')
+  check('rc.3 动态未就绪：attachFailed 诚实列出两个 web 工具',
+    result.ok && JSON.stringify(result.snapshot.attachFailed.map(item => item.name).sort()) === JSON.stringify(['web_fetch', 'web_search']),
+    result.ok ? JSON.stringify(result.snapshot.attachFailed.map(item => item.name)) : '')
+  check('rc.3 动态未就绪：notice 明确说挂载失败并点名 web_search/web_fetch',
+    result.ok && result.notice.includes('挂载失败') && result.notice.includes('web_search') && result.notice.includes('web_fetch'),
+    result.ok ? result.notice : '')
+  check('rc.3 动态未就绪：当前静态工具已不可见',
+    ['read', 'write', 'bash', 'cua', 'standard_only'].every(name => !layer.visibleNames().includes(name)),
+    layer.visibleNames().join(','))
+  await switchMod.revertMode(ctx, { sessionId })
+}
+
+// ---------------------------------------------------------------- 17. rc.2 及更老的 0.3.0 宿主没有 visible()：保留旧 potential 逻辑
+{
+  const layer = makeModernToolLayer({
+    targetTools: [makeTool('ptc_new_tool')],
+    dynamic: [{ name: 'web_search' }],
+  })
+  delete layer.tools.visible
+  const sessionId = 'session-m17-00000017'
+  const { ctx } = makeCtx(layer, { sessionId })
+  const desired = await switchMod.toolsetOfMode(ctx, 'ptc')
+  check('宿主无 visible()：仍能读出目标工具',
+    desired.available === true && desired.names.has('ptc_new_tool') && desired.names.has('read'),
+    [...desired.names].join(','))
+  check('宿主无 visible()：known 里不在 getAll 的动态名仍进 potential',
+    JSON.stringify([...desired.potential]) === JSON.stringify(['web_search']),
+    [...desired.potential].join(','))
 }
 
 let failed = 0
