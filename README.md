@@ -81,7 +81,7 @@ DSH 的模式（Standard / PTC / Code / Research …）是会话启动那一刻�
   - **0.3.0-rc.3 的受限 root（allow 名单）**：chat 预设的 `getAll(scope)` 只剩 allow 名单内的工具，
     而 `names(scope).known` 仍列出 read/write/bash/cua 等继承名。插件用 `tools.visible(scope)` 区分：
     被 allow 挡掉的静态工具照常卸载，只有 layers 里本来就不可见、按 Agent 动态 include 的名字才留在
-    `potential`，因此切到 chat 后只会保留就绪的 `web_search` / `web_fetch`；
+    `potential`，因此切到 chat 后只会保留就绪的 `web_search` / `web_fetch`（0.3.0-rc.4 的该行为与 rc.3 一致，0.1.14 实测）；
   - **PTC 目标 / 当前模式**：0.3.0 里 `run_code` 的 `getAll()` 只返回它自己，软切换不改执行通道，
     遇到这类切换会直接拒绝并给出 `/migrate-session --mode <id>` 指引，原状态不动；
   - 另挂一道 `tools.guard` 兜底，防止绕开 schema 直接派发。
@@ -151,7 +151,7 @@ DSH 的模式（Standard / PTC / Code / Research …）是会话启动那一刻�
 
 ## 安装
 
-需要 DSH `>=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0`（0.3.0-rc.2 起用 `tools.getAll` / `tools.names` 新接口；0.3.0-rc.3 起结合 `tools.visible` 处理 chat 预设的 root allow 名单）、Node 22+。**没有 install 脚本，没有构建期依赖。**
+需要 DSH `>=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0`（0.3.0-rc.2 起用 `tools.getAll` / `tools.names` 新接口；0.3.0-rc.3 起结合 `tools.visible` 处理 chat 预设的 root allow 名单；0.3.0-rc.4 已实测兼容）、Node 22+。**没有 install 脚本，没有构建期依赖。**
 
 **从 npm 装（已发布时最简单）**：侧栏 **插件** → **添加插件** → 输入包名 `dsh-mode-exchange`，
 装完点「立即启用」即可。等价的工具调用：

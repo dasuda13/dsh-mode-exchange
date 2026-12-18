@@ -4,6 +4,21 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.14] - 2026-12-18
+
+### 变更
+- **验证兼容 DSH 0.3.0-rc.4（无需改动适配代码）**。把从 0.3.0-rc.3 安装包抽出的 1604 个宿主运行时文件与
+  0.3.0-rc.4 的 app.asar 逐字节比对：1577 个相同，27 个差异全部是 `package.json` 的版本号与依赖版本号
+  （0.3.0-rc.3 → 0.3.0-rc.4），库代码、导出与内置预设 patch 文件均未变；升级指南也没有新增章条。
+  0.1.13 用 `tools.getAll` / `tools.names` / `tools.visible` 处理 chat 预设 root allow 的逻辑可直接沿用。
+
+### 测试
+- 在 0.3.0-rc.4 运行时副本上（全部库文件与 rc.4 app.asar 逐字节一致，仅包版本标为 rc.4）用真实
+  `dsh-tools` ToolsService 与 `AgentToolRegistry` 重跑切换端到端（17/17 通过）：standard → chat 只保留就绪的 `web_search` / `web_fetch`，
+  `revertMode` 完整恢复，重复切换幂等。
+- `npm run smoke` 全绿（10 个脚本，smoke-switch 110/110），`node scripts/build-client.mjs --check` 通过。
+- `engines.dsh` 仍为 `>=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0`，已实测包含 0.3.0-rc.4。
+
 ## [0.1.13] - 2026-12-18
 
 ### 修复

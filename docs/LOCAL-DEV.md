@@ -14,7 +14,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| DSH 版本 | 0.2.2-rc.3 以上、0.3.0 以下（`package.json` 的 `engines.dsh`） |
+| DSH 版本 | 0.2.2-rc.3 以上、0.3.0 以下，或 0.3.0-rc.2 以上、0.4.0 以下（0.3.0-rc.4 已实测；见 `package.json` 的 `engines.dsh`） |
 | Node | 22 及以上（只用来跑本地脚本；插件本体在宿主里跑） |
 | profile | `desktop`（`%USERPROFILE%\.dsh\profiles\desktop`） |
 
