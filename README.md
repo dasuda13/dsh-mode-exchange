@@ -82,8 +82,12 @@ DSH 的模式（Standard / PTC / Code / Research …）是会话启动那一刻�
     而 `names(scope).known` 仍列出 read/write/bash/cua 等继承名。插件用 `tools.visible(scope)` 区分：
     被 allow 挡掉的静态工具照常卸载，只有 layers 里本来就不可见、按 Agent 动态 include 的名字才留在
     `potential`，因此切到 chat 后只会保留就绪的 `web_search` / `web_fetch`（0.3.0-rc.4 的该行为与 rc.3 一致，0.1.14 实测）；
-  - **PTC 目标 / 当前模式**：0.3.0 里 `run_code` 的 `getAll()` 只返回它自己，软切换不改执行通道，
-    遇到这类切换会直接拒绝并给出 `/migrate-session --mode <id>` 指引，原状态不动；
+  - **PTC 目标 / 当前模式**：0.3.0 里 `run_code` 的 `getAll()` 只返回它自己，真正的绑定工具在目标
+    `PtcToolRegistry.bindings(scope)` 里。插件在会话作用域安装持久根工具路由：native → PTC 时切到
+    目标 PTC 通道、按绑定表补挂/卸载 layer 工具并追加 PTC-only 约束与动态 SDK；PTC → native 时切回
+    读 layer 的原生委托，卸载 `run_code` 入口与多余绑定并恢复原生工具；PTC → PTC 按目标绑定重新求差；
+    回退恢复原通道、工具与提示词。宿主缺少 `tools.setRoot` / `selectBaseRoot` 或取不到目标 PTC 通道
+    实例时仍安全拒绝并指引 `/migrate-session --mode <id>`，原状态不动；
   - 另挂一道 `tools.guard` 兜底，防止绕开 schema 直接派发。
 - `/switch-mode --revert` —— 按入口快照整体回退。
 - `/switch-mode --list` —— 运行时枚举全部模式（**零硬编码**），标出当前、默认、装配失败的。
@@ -209,17 +213,23 @@ plugin_manager({ action: "list_plugins" })   // 状态应为 active
 > 它的 `web_search` / `web_fetch` 是按 Agent 动态提供的工具：没就绪时软切换拿不到定义，
 > 会如实列进「挂载失败」并提示用 `/migrate-session --mode chat` 重建会话。
 
-### 例 1b：PTC 目标会被拒绝
+### 例 1b：在原生模式与 PTC 之间切换
 
 ```
 /switch-mode ptc
-  → 「PTC」模式通过 PTC 程序入口 run_code 调用工具，工具集由执行通道单独装配；
-    运行期软切换换不了执行通道，无法真正切换。
-    请用 /migrate-session --mode ptc 以目标模式重建会话；本次未改动会话状态。
+  → 已切换至「PTC」模式，工具集已变更。已卸载 N 个工具。已新增挂载 1 个工具。
+    撤销请用 /switch-mode --revert。
+
+/switch-mode standard
+  → 已切换至「标准」模式，工具集已变更。已卸载 1 个工具。
+    撤销请用 /switch-mode --revert。
 ```
 
-这就是「工具执行器不变」的硬边界：DSH 0.3.0 里 PTC 模式的 `getAll()` 只返回
-`run_code` 一个入口（原生工具藏在程序内的 bindings），软切换不冒充能改它。
+DSH 0.3.0 里 PTC 模式的 `getAll()` 只返回 `run_code` 一个入口（原生工具藏在程序内的
+bindings）。插件会在会话作用域安装持久根工具路由，切到目标 `PtcToolRegistry` 并在 layer
+层调整绑定工具，同时把宿主原本只挂在 PTC 预设作用域里的 PTC-only 约束与 SDK 提示词按当前
+`toolStep` 动态补上；切回原生模式时把根路由恢复为读 layer 的原生工具，并移除 `run_code` 入口。
+宿主没有根切换 API 时仍会拒绝并建议用迁移重建。
 
 ### 例 2：把一个会话迁到 PTC，保留旧会话
 
@@ -259,15 +269,17 @@ plugin_manager({ action: "list_plugins" })   // 状态应为 active
 
 | | 真模式装配（新建会话） | 本插件软切换 |
 | --- | --- | --- |
-| 插件组合 | 按预设声明挂载 | **不变**，只改提示词与工具可见性 |
-| 工具执行器 | 由预设决定（native / PTC） | **不变** —— PTC 的 `run_code` 传输层不会因切换出现；目标或当前是 PTC 时直接拒绝（0.3.0） |
+| 插件组合 | 按预设声明挂载 | **不变**，只改提示词、工具可见性与会话根路由的委托目标 |
+| 工具执行器 | 由预设决定（native / PTC） | native ↔ PTC 可在运行期切换：会话级根工具路由委托到原根、layer 层原生工具或目标 PTC 通道（0.3.0-rc.2+，需 `tools.setRoot` / `selectBaseRoot` 与目标 `bindings()`） |
 | 会话 ID | 新的 | 不变 |
 | 历史 | 复制过去 | 原地保留 |
 | 子代理 / 团队 | 按新预设 | 不变 |
 
-**能做到**：目标模式有哪些工具、提示词怎么写、模型看见的工作方式。
-**做不到**：换掉工具的执行通道。软切换后调用被卸载的工具会被拒绝（有明确报错），
-而不是"看起来能用其实没走对通道"。命令返回和面板都会主动告知这一点。
+**能做到**：目标模式有哪些工具、提示词怎么写、模型看见的工作方式，以及原生与 PTC 执行通道之间的切换。
+**做不到**：替换插件组合本身（子代理、团队、压缩策略等仍按启动时预设）。插件重载时会重建提示词声明与
+guard，并接续仍存活的会话根路由；已安装的工具层注册随 Agent 存活，宿主重启或 Agent 结束后需重新执行
+切换。软切换后调用被卸载的工具会被拒绝（有明确报错），而不是"看起来能用其实没走对通道"。
+宿主缺少根切换 API 时，命令返回和面板会主动告知并用迁移兜底。
 
 ### 2. FR-9 的「删除旧会话」实现为 **归档**
 

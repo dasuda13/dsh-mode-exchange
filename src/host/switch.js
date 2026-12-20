@@ -3,17 +3,20 @@
  *
  * 为什么不能真的改 preset：宿主把「模式」定义为会话启动时凝固的插件组合，
  * `agentPresets.select()` 只对首轮之前的空白会话生效，`recompose()` 要求 blank Agent。
- * 已产生历史消息的会话无法重新装配。因此这里做的是「软切换」，用三条真实生效的通道
+ * 已产生历史消息的会话无法重新装配。因此这里做的是「软切换」，用四条真实生效的通道
  * 把会话在运行期重构成目标模式的行为：
  *
  *   1. 工具层 —— `agent.ctx.tools.restrict({ deny })`：agent 作用域的限制会与
  *      祖先层（preset 层）的注册求交，被 deny 的工具从 schema 声明与 dispatch 两侧
  *      同时消失，而 preset 自己的注册层不受影响。这是「卸载模式专属工具」的真实实现。
  *      `agent.ctx.tools.register(def)` 用于补挂目标模式有、当前没有的工具（真挂载）。
- *   2. 提示词层 —— `agent.ctx.on('system-prompt/assemble', ...)` 是作用域内的
+ *   2. 执行通道路由 —— 在 Agent 作用域安装一次持久根工具路由（不 dispose，避免 setRoot 留下
+ *      墓碑），按目标模式委托给安装前的原根（original）、layer 层原生工具（native）或目标
+ *      PtcToolRegistry（ptc）。PTC 的隐藏绑定工具同样经 layer 层注册/卸载。
+ *   3. 提示词层 —— `agent.ctx.on('system-prompt/assemble', ...)` 是作用域内的
  *      waterfall。它拿到完整装配结果后，把旧模式的 section 整段摘掉、换成目标模式的
  *      说明，这就是「替换对应系统提示词」的真实实现（不是往末尾追加一句话）。
- *   3. 兜底层 —— guard.js 的会话级拒绝表，保证限制即便在某宿主版本上失效也不会越权。
+ *   4. 兜底层 —— guard.js 的会话级拒绝表，保证限制即便在某宿主版本上失效也不会越权。
  *
  * 作用域：全部注册都挂在 `agent.ctx` 上，随 Agent 生命周期 unwind，
  * 不会写全局 profile，也不会影响其它会话（FR-3）。
@@ -30,9 +33,15 @@ const OWN_SECTION = 'mode-exchange.active'
 /** 宿主为 PTC 程序入口保留的工具名：带它的工具集走的是 PTC 执行通道。 */
 const RUN_CODE = 'run_code'
 
+/** 与宿主 dsh-tool-registry-ptc 的 tools:ptc-only 段保持一致的入口说明。 */
+const PTC_ONLY_INSTRUCTION = '`run_code` is the only tool you can call directly — a tool call naming any other tool fails. Reach every tool the SDK declares below from inside the program.'
+
+/** 跨模块重载保留的 router 表：key 是 Agent 对象，value 是装在 Agent 作用域上的根工具路由。 */
+const ROUTER_REGISTRY_KEY = Symbol.for('dsh-mode-exchange.mode-routers')
+
 /** @typedef {{ names: Set<string>, definitions: Map<string, any>, whens: Map<string, any>, potential: Set<string>, available: boolean, reason: string }} Toolset */
 
-/** @type {Map<string, { text: string, drop: Set<string> | null, dispose: () => void }>} */
+/** @type {Map<string, { text: string, drop: Set<string> | null, router?: any, dispose: () => void }>} */
 const active = new Map()
 
 /**
@@ -199,6 +208,89 @@ function collectToolset(tools, scope) {
 }
 
 /**
+ * 只读作用域 layer 层的可见工具名（不受 root 的 allow 名单裁剪）。
+ * PTC 的 bindingEntries 与原生 root 都从这一层取工具，所以切到/切出 PTC 时
+ * 必须以它为基准计算要 deny / 补挂的差异，而不是以当前 root.getAll 为准。
+ * @param {any} tools
+ * @param {any} scope
+ * @returns {Set<string> | null}
+ */
+function layerVisibleOf(tools, scope) {
+  if (typeof tools?.visible !== 'function') return null
+  try {
+    const view = tools.visible(scope)
+    const names = new Set()
+    if (view instanceof Map) {
+      for (const [key, definition] of view.entries()) {
+        const name = typeof key === 'string' ? key : definition?.name
+        if (typeof name === 'string' && name.length > 0) names.add(name)
+      }
+    } else if (Array.isArray(view)) {
+      for (const definition of view) {
+        if (typeof definition?.name === 'string' && definition.name.length > 0) names.add(definition.name)
+      }
+    } else if (view !== null && typeof view === 'object') {
+      for (const key of Object.keys(view)) if (key.length > 0) names.add(key)
+    }
+    return names
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 读出 PTC root 对目标 preset scope 的隐藏绑定（程序内可调用的工具）。
+ * 绑定里的静态工具与 native 层工具一样，可被 restrict 摘掉；只出现在 known 里的
+ * 动态名字仍记 potential，避免误 deny 当前已可见的同名动态工具。
+ * @param {any} tools
+ * @param {any} root
+ * @param {any} scope
+ * @returns {Toolset}
+ */
+function collectBindingToolset(tools, root, scope) {
+  const result = emptyToolset()
+  if (typeof root?.bindings !== 'function') {
+    throw new Error('目标 PTC 执行通道没有提供 bindings()，无法枚举程序内绑定')
+  }
+  const raw = root.bindings(scope)
+  if (Array.isArray(raw)) {
+    for (const definition of raw) {
+      const name = definition?.name
+      if (typeof name !== 'string' || name.length === 0) continue
+      result.names.add(name)
+      result.definitions.set(name, definition)
+    }
+  } else if (raw instanceof Map) {
+    for (const [name, definition] of raw.entries()) {
+      result.names.add(name)
+      result.definitions.set(name, definition)
+    }
+  } else if (raw !== null && typeof raw === 'object') {
+    for (const [name, definition] of Object.entries(raw)) {
+      result.names.add(name)
+      result.definitions.set(name, definition)
+    }
+  } else {
+    throw new Error('PTC 绑定列表的返回格式不可识别（既不是数组也不是映射）')
+  }
+  result.available = true
+  const layerVisible = layerVisibleOf(tools, scope)
+  if (typeof tools.names === 'function') {
+    try {
+      const known = tools.names(scope)?.known
+      if (known instanceof Set || Array.isArray(known)) {
+        for (const name of known) {
+          if (typeof name === 'string' && name.length > 0 && !result.names.has(name) && !layerVisible?.has(name)) result.potential.add(name)
+        }
+      }
+    } catch {
+      // 拿不到 known 就只按绑定名判断
+    }
+  }
+  return result
+}
+
+/**
  * 求某个模式会拥有的工具集。
  *
  * 用 `agentPresets.acquireScope(modeId)` 拿到该 preset 的装配 scope，
@@ -233,6 +325,175 @@ export async function toolsetOfMode(ctx, modeId) {
     } catch {
       // 释放失败不影响结论
     }
+  }
+}
+
+/**
+ * 一次 acquireScope 同时读出目标模式的工具集与（若目标是 PTC）它的执行通道实例。
+ * PTC preset 的 root 就是 PtcToolRegistry：getAll 只返回 run_code，真正能调用的
+ * 工具藏在 root.bindings(scope) 里。lease 释放后生成作用域仍然存活，root 引用可继续使用。
+ * @param {any} ctx
+ * @param {string} modeId
+ * @returns {Promise<{ toolset: Toolset, ptc?: { root: any, bindings: Toolset }, ptcError?: string }>}
+ */
+async function modeRuntimeOf(ctx, modeId) {
+  const presets = serviceOf(ctx, 'agentPresets')
+  const tools = serviceOf(ctx, 'tools')
+  if (typeof presets?.acquireScope !== 'function') {
+    return { toolset: emptyToolset(false, '当前宿主没有提供 agentPresets.acquireScope，无法读取目标模式的工具集') }
+  }
+  if (typeof tools?.getAll !== 'function' && typeof tools?.definitions !== 'function') {
+    return { toolset: emptyToolset(false, '当前宿主的 tools 服务没有提供 getAll/definitions，无法读取目标模式的工具集') }
+  }
+  let lease
+  try {
+    lease = await presets.acquireScope(modeId)
+  } catch (error) {
+    return { toolset: emptyToolset(false, `取得模式「${modeId}」的装配作用域失败：${error instanceof Error ? error.message : String(error)}`) }
+  }
+  try {
+    let toolset
+    try {
+      toolset = collectToolset(tools, lease.key)
+    } catch (error) {
+      return { toolset: emptyToolset(false, `读取模式「${modeId}」的工具集失败：${error instanceof Error ? error.message : String(error)}`) }
+    }
+    if (toolset.available && toolset.names.has(RUN_CODE) && typeof tools.selectBaseRoot === 'function') {
+      try {
+        const root = tools.selectBaseRoot(lease.key)
+        if (root !== undefined && root !== null && typeof root.bindings === 'function') {
+          const bindings = collectBindingToolset(tools, root, lease.key)
+          return { toolset, ptc: { root, bindings } }
+        }
+        return { toolset, ptcError: '目标模式的根注册表不是带 bindings() 的 PTC 执行通道' }
+      } catch (error) {
+        return { toolset, ptcError: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    return { toolset }
+  } finally {
+    try {
+      await lease?.[Symbol.asyncDispose]?.()
+    } catch {
+      // 释放失败不影响结论
+    }
+  }
+}
+
+/** @returns {WeakMap<object, any>} */
+function routerRegistry() {
+  if (globalThis[ROUTER_REGISTRY_KEY] === undefined) globalThis[ROUTER_REGISTRY_KEY] = new WeakMap()
+  return globalThis[ROUTER_REGISTRY_KEY]
+}
+
+/** @param {any} agent @returns {any} */
+function routerOf(agent) {
+  return routerRegistry().get(agent)
+}
+
+function notifyTools(tools) {
+  try {
+    if (typeof tools?.notifyChange === 'function') tools.notifyChange()
+    // 0.3.0 的 ToolsService.notifyChange 是私有箭头属性；同一效果是向服务上下文发 tools/change。
+    else if (tools?.ctx !== undefined && typeof tools.ctx.emit === 'function') tools.ctx.emit('tools/change')
+  } catch {
+    // 通知失败不影响工具表本身
+  }
+}
+
+/**
+ * 在 Agent 作用域上安装一次的根工具路由。
+ *
+ * 为什么不能像 restrict 那样每次切换都 setRoot/dispose：ToolsService.setRoot 的清理会
+ * 留下墓碑（record.registry = undefined），之后 selectBaseRoot 不会再回落到预设根。
+ * 所以这里只安装一次持久 router，切换时改它委托的目标：
+ *   original → 安装前该 Agent 的根（原生 preset 的 NativeToolRegistry 或 PTC 的 PtcToolRegistry）
+ *   native   → ToolsService.registrations 源（layer 层：继承工具 ± restrict ± own register）
+ *   ptc      → 目标 PTC preset 的 PtcToolRegistry（只有 run_code，绑定走 layer 层）
+ * 回退只把 mode 设回 original，不 dispose。
+ * @param {any} originalRoot
+ */
+function createModeRouter(originalRoot) {
+  const sources = []
+  const router = {
+    mode: 'original',
+    originalRoot,
+    ptcRoot: null,
+    setMode(mode, ptcRoot = null) {
+      router.mode = mode
+      router.ptcRoot = mode === 'ptc' ? ptcRoot : null
+    },
+    include(source) {
+      sources.push(source)
+      return () => {
+        const index = sources.indexOf(source)
+        if (index >= 0) sources.splice(index, 1)
+      }
+    },
+    get(name, scope) {
+      if (router.mode === 'ptc' && router.ptcRoot !== null) return router.ptcRoot.get(name, scope)
+      if (router.mode === 'native') {
+        let found
+        for (const source of sources) {
+          const definition = source.get(name, scope)
+          if (definition !== undefined) {
+            if (found !== undefined && found !== definition) throw new Error('工具在多个来源中重复注册：' + name)
+            found = definition
+          }
+        }
+        return found
+      }
+      return router.originalRoot?.get?.(name, scope)
+    },
+    getAll(scope) {
+      if (router.mode === 'ptc' && router.ptcRoot !== null) return router.ptcRoot.getAll(scope)
+      if (router.mode === 'native') {
+        const merged = new Map()
+        for (const source of sources) {
+          for (const definition of source.getAll(scope) ?? []) {
+            if (typeof definition?.name === 'string' && definition.name.length > 0) merged.set(definition.name, definition)
+          }
+        }
+        return [...merged.values()]
+      }
+      return router.originalRoot?.getAll?.(scope) ?? []
+    },
+  }
+  return router
+}
+
+/**
+ * 把 Agent 的根路由切到 mode（首次调用时安装 router）。
+ * @param {any} agent @param {any} tools @param {'original'|'native'|'ptc'} mode @param {any} [ptcRoot]
+ */
+function applyRouterMode(agent, tools, mode, ptcRoot = null) {
+  let router = routerOf(agent)
+  if (router !== undefined) {
+    router.setMode(mode, ptcRoot)
+    notifyTools(tools)
+    return router
+  }
+  if (typeof tools?.selectBaseRoot !== 'function' || typeof agent?.ctx?.tools?.setRoot !== 'function') {
+    throw new Error('当前宿主没有提供 tools.setRoot / selectBaseRoot，无法挂载可切换的根工具路由')
+  }
+  const originalRoot = tools.selectBaseRoot(agent)
+  if (originalRoot === undefined || originalRoot === null) throw new Error('当前会话没有可接管的根工具注册表')
+  router = createModeRouter(originalRoot)
+  router.setMode(mode, ptcRoot)
+  const dispose = agent.ctx.tools.setRoot(router)
+  router.dispose = typeof dispose === 'function' ? dispose : () => {}
+  routerRegistry().set(agent, router)
+  notifyTools(tools)
+  return router
+}
+
+/** 把已安装的 router 恢复为委托安装前的原根（不 dispose，避免留下墓碑）。 */
+function resetRouter(agent, tools) {
+  const router = routerOf(agent)
+  if (router === undefined) return
+  if (router.mode !== 'original' || router.ptcRoot !== null) {
+    router.setMode('original', null)
+    notifyTools(tools)
   }
 }
 
@@ -336,10 +597,31 @@ function buildPrompt(modeId, modeName, unavailable, attached, attachFailed = [],
 }
 
 /**
+ * PTC 目标模式的提示词段：入口说明 + 当前这一步的 tools SDK。
+ * 目标 PTC 代是在另一个 preset scope 里挂载的，它自己的 tools:sdk section 不会出现在
+ * 当前 Agent 的装配里；这里在提示词替换时按同一份 PtcToolRegistry 动态补上。
+ * @param {any} root
+ * @param {any} context system-prompt/assemble 的上下文（含宿主注入的 toolStep）
+ * @returns {string}
+ */
+function ptcPromptOf(root, context) {
+  const toolStep = context?.toolStep
+  let sdk = ''
+  try {
+    if (toolStep !== undefined && toolStep !== null && typeof root?.renderSdk === 'function') {
+      sdk = root.renderSdk(toolStep)
+    }
+  } catch {
+    sdk = ''
+  }
+  return typeof sdk === 'string' && sdk.length > 0 ? PTC_ONLY_INSTRUCTION + '\n\n' + sdk : PTC_ONLY_INSTRUCTION
+}
+
+/**
  * 在 agent 作用域内安装提示词替换。
  * @param {any} agent
  * @param {string} sessionId
- * @param {() => string} textOf
+ * @param {(context?: any) => string} textOf
  * @returns {{ dispose: () => void, state: { drop: Set<string> | null } }}
  */
 function installPromptSwap(agent, sessionId, textOf) {
@@ -350,12 +632,12 @@ function installPromptSwap(agent, sessionId, textOf) {
       // 退路：没有 waterfall 通道时，退化为追加一个高序号 section（软切换的弱化形态）
       return undefined
     }
-    return agent.ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
+    return agent.ctx.on('system-prompt/assemble', async (assembly, context, next) => {
       const result = await next()
       try {
         const mine = {
           name: OWN_SECTION,
-          text: textOf(),
+          text: textOf(context),
           interpolate: false,
         }
         if (state.drop === null) {
@@ -405,23 +687,35 @@ export async function switchMode(ctx, input) {
 
   const before = await currentModeOf(ctx, sessionId)
 
-  // 先读工具集、做 PTC 判定，再动任何状态：拒绝时不能把会话上已有的软切换拆掉。
-  const desired = await toolsetOfMode(ctx, modeId)
+  // 先读目标模式的工具集与 PTC 执行通道，再动任何状态：读取失败时保留已有软切换，不误拆。
+  const runtime = await modeRuntimeOf(ctx, modeId)
+  const desired = runtime.toolset
   const pre = currentToolsetOf(ctx, agent)
   const targetIsPtc = desired.available && desired.names.has(RUN_CODE)
   const currentIsPtc = pre.available && pre.names.has(RUN_CODE)
-  if (desired.available && pre.available && targetIsPtc !== currentIsPtc) {
-    // PTC 模式的可见工具由 PtcToolRegistry 这个 root 给出（只有 run_code），
-    // 原生工具藏在程序内的 bindings 里；软切换改不了 root 与程序内绑定。
-    const ptcName = targetIsPtc ? target.name : '当前'
-    return {
-      ok: false,
-      reason: `「${ptcName}」模式通过 PTC 程序入口 ${RUN_CODE} 调用工具，工具集由执行通道单独装配；运行期软切换换不了执行通道，无法真正切换。请用 /migrate-session --mode ${target.id} 以目标模式重建会话；本次未改动会话状态。`,
+  const tools = serviceOf(ctx, 'tools')
+  const canSwapRoot = typeof tools?.selectBaseRoot === 'function' && typeof agent.ctx?.tools?.setRoot === 'function'
+  if (desired.available && pre.available && (targetIsPtc || currentIsPtc)) {
+    if (!canSwapRoot) {
+      return {
+        ok: false,
+        reason: `当前宿主没有提供可切换的根工具注册表（tools.setRoot / selectBaseRoot），无法把「${target.name}」模式的执行通道挂到本会话。请升级 DSH，或用 /migrate-session --mode ${target.id} 重建会话；本次未改动会话状态。`,
+      }
+    }
+    if (targetIsPtc && runtime.ptc === undefined) {
+      return {
+        ok: false,
+        reason: `无法取得「${target.name}」模式的 PTC 执行通道实例${runtime.ptcError ? `：${runtime.ptcError}` : ''}。请用 /migrate-session --mode ${target.id} 重建会话；本次未改动会话状态。`,
+      }
     }
   }
 
   // 先撤掉同一会话上已有的软切换，保证重复执行是幂等的（不叠加）。
   await revertMemory(sessionId)
+  // 上一模式登记在会话级 guard 里的拒绝项不能残留到新模式；否则切回后工具仍被兜底拦截。
+  clearDeny(sessionId)
+  // 插件重载或旧内存态丢失时，Agent 上仍可能留着上次安装的 router；先让它委托原根再计算差异。
+  resetRouter(agent, tools)
 
   // 撤掉旧内存态后再读一次当前可见工具集（上一次补挂的工具已随 dispose 移除）。
   const live = currentToolsetOf(ctx, agent)
@@ -430,13 +724,13 @@ export async function switchMode(ctx, input) {
   // 为什么要有 warning：宿主读不到工具集、或读到空集时，绝不能把「空」当成
   // 「目标模式没有工具」去 deny 当前所有工具。此时只换提示词并把原因写清楚。
   let warning = ''
-  if (targetIsPtc && currentIsPtc) {
-    warning = `当前模式与目标模式都经由 PTC 程序入口 ${RUN_CODE} 调用工具，程序内可用的工具绑定由当前装配决定，软切换无法替换，保持不变`
-  } else if (!desired.available) {
+  if (!desired.available) {
     warning = desired.reason || '无法读取目标模式的工具集'
   } else if (!live.available) {
     warning = live.reason || '无法读取当前会话的工具集'
-  } else if (desired.names.size === 0 && desired.potential.size === 0) {
+  } else if (targetIsPtc && runtime.ptc === undefined) {
+    warning = `无法取得目标模式的 PTC 执行通道实例${runtime.ptcError ? `：${runtime.ptcError}` : ''}`
+  } else if (!targetIsPtc && desired.names.size === 0 && desired.potential.size === 0) {
     warning = `模式「${target.name}」没有列出任何可见工具（可能是预设未暴露工具或作用域不匹配），无法判断与当前工具集的差异，为避免误卸载，不改动工具集`
   }
 
@@ -449,15 +743,36 @@ export async function switchMode(ctx, input) {
   /** @type {Array<() => void>} */
   const disposers = []
   let scoped = false
+  /** @type {any} */
+  let router
 
   if (warning === '') {
     // potential 里的名字是目标预设可能提供、但此刻没对它的 scope 列出的动态工具：
     // 当前会话已经可见的这类工具不算「多余」，不能 deny。
-    const unavailable = [...present].filter(name => !desired.names.has(name) && !desired.potential.has(name)).sort()
-    const missing = [...desired.names].filter(name => !present.has(name)).sort()
+    // 涉及 PTC 时，root.getAll 只给出 run_code；真正的工具集在 layer 层（PTC 的 bindings /
+    // 原生 root 的 registrations 都从这一层取），所以以 tools.visible(agent) 为比较基准。
+    const layerNames = layerVisibleOf(tools, agent)
+    const baseline = layerNames ?? present
+    let unavailable
+    let missing
+    let deferred
+    if (targetIsPtc) {
+      const bindings = runtime.ptc.bindings
+      const wanted = new Set([...bindings.names, ...bindings.potential])
+      unavailable = [...baseline].filter(name => name !== RUN_CODE && !wanted.has(name)).sort()
+      missing = [...bindings.names].filter(name => !baseline.has(name)).sort()
+      deferred = [...bindings.potential].filter(name => !baseline.has(name)).sort()
+    } else if (currentIsPtc) {
+      unavailable = [...baseline].filter(name => name !== RUN_CODE && !desired.names.has(name) && !desired.potential.has(name)).sort()
+      missing = [...desired.names].filter(name => !baseline.has(name)).sort()
+      deferred = [...desired.potential].filter(name => !baseline.has(name)).sort()
+    } else {
+      unavailable = [...present].filter(name => !desired.names.has(name) && !desired.potential.has(name)).sort()
+      missing = [...desired.names].filter(name => !present.has(name)).sort()
+      deferred = [...desired.potential].filter(name => !present.has(name)).sort()
+    }
     // 目标预设可能提供、但此刻当前会话也没开放的动态工具：定义只在 Agent 自己的视图里，
     // 软切换拿不到定义也没法代为挂载，如实告诉用户而不是假装已经挂上。
-    const deferred = [...desired.potential].filter(name => !present.has(name)).sort()
     for (const name of deferred) {
       attachFailed.push({
         name,
@@ -465,7 +780,6 @@ export async function switchMode(ctx, input) {
       })
     }
 
-    const tools = serviceOf(ctx, 'tools')
     // deny 只能点名「继承来的」工具：agent 作用域自己 register 的名字不在
     // restrictable 名单里（0.3.0 是 tools.names(scope).restrictable），混进 deny 会让 restrict() 整体抛错、
     // 一条都限制不上（上一轮补挂的工具就属于这一类）。
@@ -495,11 +809,13 @@ export async function switchMode(ctx, input) {
     // ② 挂载：目标模式有、当前没有的工具，用其定义在 agent 作用域补挂。
     //    老宿主（0.2.x）有 when 门控：没有 when 会被当作无条件可见，条件型工具必须带上；
     //    0.3.0 的 register 只收定义本身，没有 when 概念（whens 为空）。
+    //    PTC 目标的绑定定义在目标执行通道的 bindings 里，不在 root.getAll（只有 run_code）里。
+    const definitionSource = targetIsPtc ? runtime.ptc.bindings : desired
     if (capabilities.scopedRestrict && missing.length > 0) {
       for (const name of missing) {
-        const definition = desired.definitions.get(name)
+        const definition = definitionSource.definitions.get(name)
         if (definition === undefined) continue
-        const when = desired.whens.get(name)
+        const when = definitionSource.whens.get(name)
         try {
           const dispose = when === undefined
             ? agent.ctx.tools.register(definition)
@@ -517,7 +833,34 @@ export async function switchMode(ctx, input) {
       }
     }
 
-    // ③ 兜底：作用域限制成功时，把真正卸载掉的清单登记到会话级 guard。
+    // ③ 执行通道：涉及 PTC 时切换 Agent 的根工具路由（首次安装持久 router，之后只改委托目标）。
+    //    PTC 目标让 getAll 返回目标 PtcToolRegistry 的 run_code，程序内绑定读 layer 层（已按上方差异调整）；
+    //    PTC → 原生目标让 getAll 直接读 layer 层的原生工具。
+    if (targetIsPtc || currentIsPtc) {
+      try {
+        router = applyRouterMode(agent, tools, targetIsPtc ? 'ptc' : 'native', targetIsPtc ? runtime.ptc.root : null)
+        scoped = true
+      } catch (error) {
+        for (const dispose of disposers.reverse()) {
+          try {
+            dispose()
+          } catch {
+            // 回滚失败继续清理其余变更
+          }
+        }
+        disposers.length = 0
+        resetRouter(agent, tools)
+        clearDeny(sessionId)
+        return {
+          ok: false,
+          reason: `切换「${target.name}」模式的执行通道失败：${error instanceof Error ? error.message : String(error)}。本次未改动会话状态。`,
+        }
+      }
+      if (targetIsPtc && !currentIsPtc) attached.push(RUN_CODE)
+      if (currentIsPtc && !targetIsPtc) denied.push(RUN_CODE)
+    }
+
+    // ④ 兜底：作用域限制成功时，把真正卸载掉的清单登记到会话级 guard。
     addDeny(
       sessionId,
       [...denied],
@@ -526,12 +869,14 @@ export async function switchMode(ctx, input) {
     )
   }
 
-  // ④ 提示词替换。
-  const prompt = installPromptSwap(
-    agent,
-    sessionId,
-    () => buildPrompt(target.id, target.name, denied, attached, attachFailed, warning),
-  )
+  // ⑤ 提示词替换。目标为 PTC 时还要补上入口说明与按当前 toolStep 动态渲染的 SDK：
+  //    目标 PTC 代自己的 tools:sdk section 属于另一个 preset 作用域，不会出现在本 Agent 的装配里。
+  const ptcRoot = warning === '' && targetIsPtc ? runtime.ptc?.root : undefined
+  const promptText = (context) => {
+    const base = buildPrompt(target.id, target.name, denied, attached, attachFailed, warning)
+    return ptcRoot === undefined ? base : base + '\n\n' + ptcPromptOf(ptcRoot, context)
+  }
+  const prompt = installPromptSwap(agent, sessionId, promptText)
   disposers.push(prompt.dispose)
 
   const record = {
@@ -548,6 +893,7 @@ export async function switchMode(ctx, input) {
   active.set(sessionId, {
     text: buildPrompt(target.id, target.name, denied, attached, attachFailed, warning),
     drop: prompt.state.drop,
+    router,
     dispose: () => {
       for (const dispose of disposers.reverse()) {
         try {
@@ -556,6 +902,8 @@ export async function switchMode(ctx, input) {
           // 卸载失败不应阻断回退
         }
       }
+      // router 不 dispose（否则留下墓碑）；只把委托目标恢复为安装前的原根。
+      if (router !== undefined) resetRouter(agent, tools)
     },
   })
   await snapshot.put(record)
@@ -610,6 +958,8 @@ export async function revertMode(ctx, input) {
   await revertMemory(sessionId)
   await snapshot.remove(sessionId)
   clearDeny(sessionId)
+  // 插件重载后 active 里可能没有 router 引用；按 Agent 再恢复一次原根（幂等）。
+  resetRouter(gate.agent, serviceOf(ctx, 'tools'))
   const name = record.fromMode ?? '原模式'
   return {
     ok: true,
@@ -716,15 +1066,23 @@ export async function restore(ctx, capabilities) {
           `工具「%s」在当前模式下已被卸载（插件重启后仍生效）。请用 /switch-mode --revert 回退。`,
         )
       }
-      const prompt = installPromptSwap(
-        gate.agent,
-        record.sessionId,
-        () => buildPrompt(record.toMode, record.toMode, record.denied, record.attached, record.attachFailed, record.warning ?? ''),
-      )
+      // 插件重载后 Agent 上的持久 router 仍在（跨模块 Symbol 注册表）：目标为 PTC 时
+      // 提示词还要继续按 router 当前委托的 PTC 根动态补 SDK，active 也要能回退它。
+      const router = routerOf(gate.agent)
+      const ptcRoot = router?.mode === 'ptc' ? router.ptcRoot : undefined
+      const promptText = (context) => {
+        const base = buildPrompt(record.toMode, record.toMode, record.denied, record.attached, record.attachFailed, record.warning ?? '')
+        return ptcRoot === undefined ? base : base + '\n\n' + ptcPromptOf(ptcRoot, context)
+      }
+      const prompt = installPromptSwap(gate.agent, record.sessionId, promptText)
       active.set(record.sessionId, {
         text: buildPrompt(record.toMode, record.toMode, record.denied, record.attached, record.attachFailed, record.warning ?? ''),
         drop: prompt.state.drop,
-        dispose: prompt.dispose,
+        router,
+        dispose: () => {
+          prompt.dispose()
+          if (router !== undefined) resetRouter(gate.agent, serviceOf(ctx, 'tools'))
+        },
       })
       restored += 1
     } catch (error) {

@@ -21,7 +21,7 @@ DSH 里「Agent 模式」（Standard / PTC / Code / Research …）在会话**�
 
 ## A. 软切换到底做了什么
 
-一次 `/switch-mode ptc` 会在**当前会话的作用域内**做三件事，全部可回退：
+一次 `/switch-mode ptc` 会在**当前会话的作用域内**做四件事，全部可回退：
 
 1. **换系统提示词。** 在 `system-prompt/assemble` 瀑布里把现有全部 section 摘掉，
    换成一条本插件生成的、描述目标模式（包含它的工具清单与工作方式）的 section。
@@ -30,6 +30,11 @@ DSH 里「Agent 模式」（Standard / PTC / Code / Research …）在会话**�
    这个限制挂在会话自己的作用域层，只影响这一个会话。
 3. **补挂新工具。** 「目标模式有、当前模式没有」的工具，用 `agent.ctx.tools.register()`
    注册进会话作用域（DSH 0.3.0 起工具定义来自 `tools.getAll(scope)`；旧宿主额外带 `when` 门控）。
+4. **切换根工具路由。** 首次涉及 PTC 时在 Agent 作用域安装一个持久根工具路由（`original` /
+   `native` / `ptc`），之后切换只改委托目标而不 dispose（`tools.setRoot` 的清理会留下墓碑，不能回退）。
+   native → PTC 委托给目标 `PtcToolRegistry`，按 `bindings(scope)` 在 layer 层补挂/卸载绑定工具，
+   并在提示词里追加 PTC-only 约束与按当前 `toolStep` 动态渲染的 SDK；PTC → native 委托给读 layer
+   的原生工具，移除 `run_code` 入口与多余绑定；PTC → PTC 按目标绑定重新求差。回退恢复安装前的原根。
 
 > **DSH 0.3.0 的变化。** 宿主移除了 `tools.definitions(scope)` / `tools.view(scope)`：
 > 枚举改走 `tools.getAll(scope)`，可限制名单改走 `tools.names(scope).restrictable`。
@@ -37,8 +42,10 @@ DSH 里「Agent 模式」（Standard / PTC / Code / Research …）在会话**�
 > 绝不把当前工具误当「多余」去 deny，并在 `snapshot.warning`、命令输出、面板和提示词里讲明原因。
 > 目标预设按 Agent 动态提供的工具（聊天模式的 `web_search` / `web_fetch`）记在 `names(scope).known`
 > 里，不会被误卸载；尚未就绪的记入 `attachFailed` 并提示 `/migrate-session`。
-> 目标或当前模式走 PTC（`getAll()` 只返回宿主保留的 `run_code`）时，软切换无法更换执行通道，
-> 会直接拒绝、原状态不动，并指引 `/migrate-session --mode <目标 id>`。
+> 目标或当前模式走 PTC 时（`getAll()` 只返回宿主保留的 `run_code`，真正的绑定工具在目标
+> `PtcToolRegistry.bindings(scope)` 里），插件用上述根路由与 layer 层差异实现双向切换。
+> 宿主缺少 `tools.setRoot` / `selectBaseRoot` 或取不到目标 PTC 通道实例时仍安全拒绝、原状态不动，
+> 并指引 `/migrate-session --mode <目标 id>`。
 
 另外挂了一道 `tools.guard` 作为兜底防线，防止有别的路径绕开 schema 直接派发。
 
@@ -49,15 +56,14 @@ DSH 里「Agent 模式」（Standard / PTC / Code / Research …）在会话**�
 
 | | 真模式装配（新建会话） | 本插件的软切换 |
 | --- | --- | --- |
-| 插件组合 | 按预设声明挂载 | 不变，只改提示词与工具可见性 |
-| 工具执行器 | 由预设决定（native / PTC） | **不变**；目标或当前模式走 PTC 时直接拒绝（0.3.0），原状态不动 |
+| 插件组合 | 按预设声明挂载 | 不变，只改提示词、工具可见性与根路由的委托目标 |
+| 工具执行器 | 由预设决定（native / PTC） | native ↔ PTC 由会话级持久根路由在运行期切换（0.3.0-rc.2+，需宿主根切换 API 与目标 `bindings()`） |
 | 会话 ID | 新的 | 不变 |
 | 历史 | 复制过去 | 原地保留 |
 | 子代理 / 团队 | 按新预设 | 不变 |
 
-所以：**如果目标模式的差别只在「有哪些工具、提示词怎么写」，软切换是够用的；
-如果差别在工具怎么被执行（PTC 的代码执行通道就是这一类），软切换做不到——
-0.3.0 下会明确拒绝并指引能力 B，不假装成功。**
+所以：**工具集、提示词以及原生/PTC 执行通道都可以软切换；插件组合本身（子代理、团队、压缩策略等）
+仍是启动时预设，不会因软切换改变。宿主缺少根切换 API 时仍明确拒绝并指引能力 B，不假装成功。**
 
 ---
 

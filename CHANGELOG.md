@@ -4,6 +4,33 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.15] - 2026-12-21
+
+### 修复
+- **PTC 与原生模式可以在运行期软切换，不再直接拒绝**。旧实现遇到 `run_code`（PTC 根只暴露这一个入口）
+  就要求用 `/migrate-session` 重建会话。现在首次涉及 PTC 时在 Agent 作用域安装一个持久根工具路由
+  （`original` / `native` / `ptc` 三态），之后切换只改委托目标而不 dispose，避免 `tools.setRoot` 的
+  清理在作用域里留下墓碑。
+- **native → PTC**：按目标 `PtcToolRegistry.bindings(scope)` 读出 `run_code` 背后的隐藏绑定工具，
+  在会话 layer 层补挂缺失定义、卸载目标不要的继承工具，并把根路由切到目标 PTC 通道（`getAll()`
+  返回 `run_code`）。提示词除目标模式说明外，还追加宿主的 PTC-only 入口约束和按当前 `toolStep`
+  动态渲染的 SDK；回退恢复原根、工具集与提示词。
+- **PTC → native**：以 `tools.visible(agent)` 的 layer 工具集为基准（PTC 下 `getAll()` 只有
+  `run_code`，不能拿它当全集），卸载多余的 PTC 绑定工具并补挂目标原生工具，把根路由切回读 layer
+  的 native 委托；`run_code` 入口从声明与派发两侧移除并登记兜底拒绝。
+- **PTC → PTC**：切换到另一个 PTC 预设时按目标通道的 bindings 重新求差，补挂目标预设自有工具，
+  无需卸载 `run_code`。回退会清掉上一轮补挂的工具与 guard 残留并回到切换前的 PTC 通道。
+- 若宿主缺少 `tools.setRoot` / `selectBaseRoot` 或取不到目标 PTC 通道实例，仍保留拒绝并指引
+  `/migrate-session` 的安全降级，不改动会话状态。
+
+### 测试
+- `scripts/smoke-switch.mjs` 更新 PTC 场景为成功路径（native→PTC、PTC→native、先普通切换再切 PTC、
+  提示词追加与回退），共 126 项全部通过；`npm run smoke` 全绿（10 个脚本）。
+- 新增本地真实运行时验证 `.verify/rc4-runtime-host/harness6.mjs`：使用从 DSH 0.3.0-rc.4 运行时副本加载的
+  真实 `ToolsService` + `NativeToolRegistry` + `PtcToolRegistry`，37/37 通过。覆盖 native→PTC→回退→
+  再切→再回退；PTC→standard（allow `read`/`write`）→回退；PTC A→PTC B（补挂 B 预设自有工具）→回退；
+  并真实触发 `system-prompt/assemble` waterfall 验证 PTC-only 约束与 SDK 的追加和撤销。
+
 ## [0.1.14] - 2026-12-18
 
 ### 变更

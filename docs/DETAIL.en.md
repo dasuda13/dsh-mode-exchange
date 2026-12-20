@@ -19,7 +19,7 @@ holds the defaults.
 
 ## A. What the soft switch actually does
 
-Within the current session's scope only, three things happen (all reversible):
+Within the current session's scope only, four things happen (all reversible):
 
 1. **Swap the system prompt.** In the `system-prompt/assemble` waterfall, every existing section is
    dropped and replaced by one section describing the target mode (its tool inventory and working
@@ -30,6 +30,14 @@ Within the current session's scope only, three things happen (all reversible):
 3. **Attach the new tools.** Tools "absent now, present in target" are registered into the session
    scope (via `agent.ctx.tools.register()`; definitions come from `tools.getAll(scope)` on DSH 0.3.0,
    while older hosts also carry a `when` gate).
+4. **Route the root tool registry.** The first switch that involves PTC installs one persistent root
+   router in the Agent scope (`original` / `native` / `ptc`); later switches only change its delegate
+   and never dispose it (disposing `tools.setRoot` leaves a tombstone, so it cannot be rolled back).
+   native → PTC delegates to the target `PtcToolRegistry`, registers/denies binding tools in the
+   session layer from `bindings(scope)`, and appends the PTC-only instruction plus the SDK rendered
+   for the current `toolStep`; PTC → native delegates to native tools read from the layer and removes
+   `run_code` and surplus bindings; PTC → PTC diffs against the target bindings. Revert restores the
+   original root.
 
 **DSH 0.3.0.** The host removed `tools.definitions(scope)` / `tools.view(scope)`: enumeration now
 uses `tools.getAll(scope)` and the restrictable names come from `tools.names(scope).restrictable`.
@@ -38,9 +46,11 @@ no tools at all), only the system prompt is swapped and a warning goes to `snaps
 command output, the panel and the prompt — current tools are never denied by mistake. Tools a target
 preset offers dynamically per Agent (e.g. chat mode's `web_search` / `web_fetch`) are listed in
 `names(scope).known`, are never denied, and when not ready yet are reported in `attachFailed` with
-a pointer to `/migrate-session`. If either side runs through the PTC entry (`run_code` is the only
-`getAll()` result), the switch is refused with no state change and a pointer to
-`/migrate-session --mode <target id>`.
+a pointer to `/migrate-session`. When either side runs through PTC (`run_code` is the only
+`getAll()` result; the real binding tools live in the target `PtcToolRegistry.bindings(scope)`),
+the router and layer diff above perform the switch in both directions. If the host lacks
+`tools.setRoot` / `selectBaseRoot`, or the target PTC channel instance cannot be obtained, the
+switch is still refused with no state change and a pointer to `/migrate-session --mode <target id>`.
 
 A `tools.guard` is installed as a second line of defence. The pre-switch state is snapshotted to
 `<data dir>/state/switches.json`, so it survives a plugin rebuild (changing settings re-runs `apply`),
@@ -48,9 +58,11 @@ and `/switch-mode --revert` undoes everything.
 
 ### Why "soft"
 
-The plugin composition, the tool *executor* (native vs PTC `run_code` transport), subagents and
-teams do not change. If the target mode differs only in *which tools exist and how the prompt reads*,
-the soft switch is enough. If it differs in *how tools are executed*, the soft switch cannot do it — on 0.3.0 it is refused with a pointer to capability B instead of pretending success.
+The plugin composition (including subagents, teams and compaction policy) does not change.
+Tools, prompts and the native/PTC *executor* can be soft-switched: the session-level persistent root
+router delegates to the original root, native tools read from the layer, or the target PTC channel
+(DSH 0.3.0-rc.2+, requires `tools.setRoot` / `selectBaseRoot` and target `bindings()`). On hosts
+without that API the switch is refused with a pointer to capability B instead of pretending success.
 
 ## B. The seven migration steps
 

@@ -142,12 +142,19 @@ function makeCtx(layer, options = {}) {
     async mount() {},
   }
   const services = {}
+  const promptHandlers = []
   const agent = {
     id: options.sessionId ?? 'session-aaaa1111',
     ctx: {
       tools: layer.tools,
-      effect: () => () => {},
-      on: () => () => {},
+      effect: (callback) => { const dispose = callback(); return typeof dispose === 'function' ? dispose : () => {} },
+      on: (event, handler) => {
+        if (options.capturePrompt === true && event === 'system-prompt/assemble') {
+          promptHandlers.push(handler)
+          return () => { const index = promptHandlers.indexOf(handler); if (index >= 0) promptHandlers.splice(index, 1) }
+        }
+        return () => {}
+      },
       get: (name) => services[name],
     },
   }
@@ -162,7 +169,7 @@ function makeCtx(layer, options = {}) {
       },
       async open() { throw new Error('mock: no session') },
     },
-    systemPrompt: { section() { return () => {} } },
+    systemPrompt: { section() { return () => {} }, async assemble() { return { sections: [] } } },
     agentTeams: { async setEnabled() {}, isEnabled() { return false } },
     workspaceRegistry: { archivedSessionIds: [] },
     sessionTitle: { get() { return undefined } },
@@ -175,7 +182,7 @@ function makeCtx(layer, options = {}) {
     on() { return () => {} },
     ...services,
   }
-  return { ctx, agent }
+  return { ctx, agent, promptHandlers }
 }
 
 // ---------------------------------------------------------------- 1. 数组契约
@@ -371,23 +378,70 @@ function makeModernToolLayer(options = {}) {
   const sinks = { restricted: [], registered: [], registerOptions: [] }
   let currentIsPtc = options.currentIsPtc === true
   let targetIsPtc = options.targetIsPtc === true
+  // ---- 根注册表模型（0.3.0 ToolsService + NativeToolRegistry + PtcToolRegistry）
+  // layer 层 = global + preset ± restrict ± own register，再叠加按 Agent 动态可见的注册表。
+  const layerList = () => {
+    const visible = new Map()
+    for (const [name, def] of [...globalMap, ...presetMap]) visible.set(name, def)
+    for (const name of dynamicVisible) visible.set(name, dynamicMap.get(name))
+    for (const restriction of restrictions) for (const name of restriction.deny) visible.delete(name)
+    for (const [name, def] of agentOwn) visible.set(name, def)
+    return [...visible.values()]
+  }
+  const layerGet = name => layerList().find(def => def.name === name)
+  const nativeTargetList = () => {
+    const listed = [...new Map([...globalMap, ...targetMap]).values()]
+    return rootAllow === null ? listed : listed.filter(tool => rootAllow.has(tool.name))
+  }
+  const makePtcRoot = (bindings) => {
+    const root = {
+      get(name) { return name === 'run_code' ? ptcDef : undefined },
+      getAll() { return [ptcDef] },
+      bindings,
+      declaredBy(toolStep) { return toolStep?.declarations?.some(d => d === ptcDef || d?.name === 'run_code') === true },
+      renderSdk(toolStep) {
+        const names = root.bindings(toolStep?.agent).map(def => def.name)
+        return 'declare const tools: { ' + names.join('; ') + ' }'
+      },
+    }
+    return root
+  }
+  // 目标 PTC 根的 bindingEntries 里 include 了目标 preset 作用域的 ToolsService.registrations：
+  // 用目标 lease.key 看是目标层的静态工具，用 Agent 看则是 Agent 自己的 layer 层。
+  const targetPtcRoot = makePtcRoot(scope => scope === targetKey ? [...globalMap.values(), ...targetMap.values()] : layerList())
+  const currentPtcRoot = makePtcRoot(() => layerList())
+  const nativeRoot = {
+    get(name, scope) { return scope === targetKey ? nativeTargetList().find(def => def.name === name) : layerGet(name) },
+    getAll(scope) { return scope === targetKey ? nativeTargetList() : layerList() },
+  }
+  const registrations = { get: (name) => layerGet(name), getAll: () => layerList() }
+  let installedRoot
+  const targetRootFor = () => targetIsPtc ? targetPtcRoot : nativeRoot
+  const currentRootFor = () => currentIsPtc ? currentPtcRoot : nativeRoot
   const tools = {
     getAll(scope) {
       if (options.getAllThrows === true) throw new Error('mock: no root registry')
       if (options.badReturn === true) return undefined
-      if (scope === targetKey) {
-        if (targetIsPtc) return [ptcDef]
-        const listed = [...new Map([...globalMap, ...targetMap]).values()]
-        return rootAllow === null ? listed : listed.filter(tool => rootAllow.has(tool.name))
-      }
-      if (currentIsPtc) return [ptcDef]
-      const visible = new Map()
-      for (const [name, def] of [...globalMap, ...presetMap]) visible.set(name, def)
-      for (const name of dynamicVisible) visible.set(name, dynamicMap.get(name))
-      for (const restriction of restrictions) for (const name of restriction.deny) visible.delete(name)
-      for (const [name, def] of agentOwn) visible.set(name, def)
-      return [...visible.values()]
+      if (scope === targetKey) return targetRootFor().getAll(scope)
+      if (installedRoot !== undefined) return installedRoot.getAll(scope)
+      return currentRootFor().getAll(scope)
     },
+    get(name, scope) {
+      if (scope === targetKey) return targetRootFor().get(name, scope)
+      if (installedRoot !== undefined) return installedRoot.get(name, scope)
+      return currentRootFor().get(name, scope)
+    },
+    selectBaseRoot(scope) {
+      if (scope === targetKey) return targetRootFor()
+      return installedRoot ?? currentRootFor()
+    },
+    setRoot(router) {
+      if (installedRoot !== undefined) throw new Error('Only one root tool registry may be installed in each scope')
+      installedRoot = router
+      const remove = router.include?.(registrations)
+      return () => { if (typeof remove === 'function') remove(); installedRoot = undefined }
+    },
+    notifyChange() { sinks.notified = (sinks.notified ?? 0) + 1 },
     // 0.3.0 的 layer 级可见视图：只列 preset/global 层里注册的名字（含被 root allow 挡掉的），
     // 不含 AgentToolRegistry 这类按 Agent 动态提供的名字。rc.3 的 chat 预设里
     // visible(lease.key) 是 read/write/bash/cua，而 getAll(lease.key) 只剩 allow 名单内的工具。
@@ -448,6 +502,17 @@ function makeModernToolLayer(options = {}) {
     targetKey,
     agentOwn,
     restrictions,
+    nativeRoot,
+    targetPtcRoot,
+    currentPtcRoot,
+    get installedRoot() { return installedRoot },
+    // 从当前生效的根看程序内绑定（PTC 模式下 = 目标 PTC 根的 bindings(agent)）。
+    effectiveBindings(scope = undefined) {
+      const root = installedRoot ?? currentRootFor()
+      // mode-exchange 安装的 router 本身不提供 bindings：按它当前委托的根取程序内绑定。
+      const bindingRoot = root.mode === 'ptc' ? root.ptcRoot : root.mode === 'original' ? root.originalRoot : root
+      return bindingRoot?.bindings ? bindingRoot.bindings(scope).map(def => def.name) : []
+    },
     isPtc: (scope) => tools.getAll(scope).some(tool => tool.name === 'run_code'),
     visibleNames: (scope = undefined) => tools.getAll(scope).map(tool => tool.name),
     setTargetIsPtc(value) { targetIsPtc = value === true },
@@ -615,7 +680,7 @@ function makeModernToolLayer(options = {}) {
     result.ok ? JSON.stringify(result.snapshot) : (result.reason ?? ''))
 }
 
-// ---------------------------------------------------------------- 12. 涉及 PTC 根的软切换：明确拒绝，不动状态
+// ---------------------------------------------------------------- 12. native → PTC：切换执行通道路由，不销毁会话
 {
   const sessionId = 'session-m12-00000012'
   const layer = makeModernToolLayer({
@@ -623,62 +688,136 @@ function makeModernToolLayer(options = {}) {
     targetTools: [],
     targetIsPtc: true,
   })
-  const { ctx } = makeCtx(layer, { sessionId })
+  const { ctx, agent, promptHandlers } = makeCtx(layer, { sessionId, capturePrompt: true })
   const desired = await switchMod.toolsetOfMode(ctx, 'ptc')
   check('0.3.0：PTC 目标作用域 getAll 只返回 run_code',
     desired.available === true && desired.names.size === 1 && desired.names.has('run_code'),
     [...desired.names].join(','))
   const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
-  check('native→PTC 被拒绝并说明原因',
-    result.ok === false && result.reason.includes('run_code') && result.reason.includes('/migrate-session --mode ptc'),
-    result.ok ? '意外成功：' + JSON.stringify(result.snapshot) : result.reason)
-  check('native→PTC 被拒时不 restrict/register/写快照',
-    layer.sinks.restricted.length === 0 && layer.sinks.registered.length === 0 && snapshot.get(sessionId) === undefined,
-    JSON.stringify(layer.sinks))
+  check('native→PTC 成功并记录执行通道', result.ok === true && result.snapshot.scoped === true,
+    result.ok ? JSON.stringify(result.snapshot) : result.reason)
+  check('native→PTC：附加 run_code 入口、卸载标准层工具',
+    result.ok && JSON.stringify(result.snapshot.attached) === JSON.stringify(['run_code'])
+      && JSON.stringify(result.snapshot.denied) === JSON.stringify(['standard_only']),
+    result.ok ? JSON.stringify(result.snapshot) : '')
+  check('native→PTC：Agent 作用域根只暴露 run_code',
+    JSON.stringify(layer.visibleNames(agent)) === JSON.stringify(['run_code'])
+      && layer.installedRoot !== undefined && layer.installedRoot !== layer.targetPtcRoot,
+    layer.visibleNames(agent).join(','))
+  check('native→PTC：程序内绑定为目标 PTC 的 read/write，不含被卸载工具',
+    JSON.stringify(layer.effectiveBindings(agent).slice().sort()) === JSON.stringify(['read', 'write']),
+    layer.effectiveBindings(agent).join(','))
+  check('native→PTC：guard 拦截被卸载工具而不是 run_code',
+    JSON.stringify(guard.deniedNames(sessionId)) === JSON.stringify(['standard_only'])
+      && guard.deniedNames(sessionId).includes('standard_only'),
+    guard.deniedNames(sessionId).join(','))
+  check('native→PTC：只 restrict 可卸载的继承层工具', layer.sinks.restricted.length === 1
+    && JSON.stringify(layer.sinks.restricted[0]) === JSON.stringify(['standard_only']), JSON.stringify(layer.sinks.restricted))
+  const oldAssembly = { sections: [{ name: 'preset.standard', text: 'old standard prompt' }, { name: 'tools', text: 'old tools' }] }
+  check('native→PTC：提示词接管已安装', promptHandlers.length === 1, String(promptHandlers.length))
+  const assembled = promptHandlers.length === 1
+    ? await promptHandlers[0](oldAssembly, { toolStep: { agent, declarations: [layer.targetPtcRoot.get('run_code')] } }, () => Promise.resolve(oldAssembly))
+    : oldAssembly
+  const assembledText = assembled.sections.map(section => section.text).join('\n')
+  check('native→PTC：提示词追加 PTC 入口约束与 SDK 绑定',
+    assembled.sections.length === 1 && assembled.sections[0].name === 'mode-exchange.active'
+      && assembledText.includes('run_code') && assembledText.includes('only tool you can call directly')
+      && assembledText.includes('declare const tools: { read; write }')
+      && !assembledText.includes('old standard prompt'),
+    assembledText)
+  const reverted = await switchMod.revertMode(ctx, { sessionId })
+  check('native→PTC→回退：恢复原根与 guard', reverted.ok === true
+    && JSON.stringify(layer.visibleNames(agent).slice().sort()) === JSON.stringify(['read', 'standard_only', 'write'])
+    && guard.deniedNames(sessionId).length === 0 && promptHandlers.length === 0,
+    layer.visibleNames(agent).join(',') + ' guard=' + guard.deniedNames(sessionId).join(',') + ' handlers=' + promptHandlers.length)
 }
 
-// ---------------------------------------------------------------- 12b. 当前是 PTC 根：切去原生模式同样被拒
+// ---------------------------------------------------------------- 12b. PTC → native：卸载入口并把绑定工具还原为可直接调用
 {
   const sessionId = 'session-m12b-00000012'
   const layer = makeModernToolLayer({
-    presetTools: [makeTool('standard_only')],
+    presetTools: [makeTool('standard_only'), makeTool('ptc_only_tool')],
     targetTools: [makeTool('standard_only')],
     currentIsPtc: true,
   })
-  const { ctx } = makeCtx(layer, { sessionId })
+  const { ctx, agent, promptHandlers } = makeCtx(layer, { sessionId, capturePrompt: true })
+  check('前提：PTC 会话根只有 run_code、程序内绑定含 preset 工具',
+    JSON.stringify(layer.visibleNames(agent)) === JSON.stringify(['run_code'])
+      && layer.effectiveBindings(agent).includes('ptc_only_tool'), layer.effectiveBindings(agent).join(','))
   const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'standard', capabilities })
-  check('PTC→native 被拒绝并给出 migrate 指引',
-    result.ok === false && result.reason.includes('/migrate-session --mode standard') && result.reason.includes('run_code'),
-    result.ok ? '意外成功：' + JSON.stringify(result.snapshot) : result.reason)
-  check('PTC→native 被拒时不 restrict/register/写快照',
-    layer.sinks.restricted.length === 0 && layer.sinks.registered.length === 0 && snapshot.get(sessionId) === undefined,
-    JSON.stringify(layer.sinks))
+  check('PTC→native 成功并记录执行通道', result.ok === true && result.snapshot.scoped === true,
+    result.ok ? JSON.stringify(result.snapshot) : result.reason)
+  check('PTC→native：guard 拦截 run_code 与被卸载的绑定工具',
+    result.ok && JSON.stringify(result.snapshot.denied.slice().sort()) === JSON.stringify(['ptc_only_tool', 'run_code'])
+      && JSON.stringify(guard.deniedNames(sessionId).slice().sort()) === JSON.stringify(['ptc_only_tool', 'run_code']),
+    result.ok ? JSON.stringify(result.snapshot.denied) : '')
+  check('PTC→native：Agent 根恢复原生工具、run_code 不再可见',
+    JSON.stringify(layer.visibleNames(agent).slice().sort()) === JSON.stringify(['read', 'standard_only', 'write'])
+      && layer.effectiveBindings(agent).length === 0,
+    layer.visibleNames(agent).join(','))
+  check('PTC→native：restrict 只点名 ptc_only_tool，不点名保留入口 run_code',
+    layer.sinks.restricted.length === 1 && JSON.stringify(layer.sinks.restricted[0]) === JSON.stringify(['ptc_only_tool']),
+    JSON.stringify(layer.sinks.restricted))
+  const oldAssembly = { sections: [{ name: 'preset.ptc', text: 'old ptc prompt' }] }
+  const assembled = promptHandlers.length === 1
+    ? await promptHandlers[0](oldAssembly, { toolStep: undefined }, () => Promise.resolve(oldAssembly))
+    : oldAssembly
+  const assembledText = assembled.sections.map(section => section.text).join('\n')
+  check('PTC→native：提示词不再追加 PTC SDK 约束',
+    promptHandlers.length === 1 && !assembledText.includes('only tool you can call directly')
+      && !assembledText.includes('declare const tools') && !assembledText.includes('old ptc prompt'),
+    assembledText)
+  const reverted = await switchMod.revertMode(ctx, { sessionId })
+  check('PTC→native→回退：原 PTC 根与程序内绑定全部恢复', reverted.ok === true
+    && JSON.stringify(layer.visibleNames(agent)) === JSON.stringify(['run_code'])
+    && JSON.stringify(layer.effectiveBindings(agent).slice().sort()) === JSON.stringify(['ptc_only_tool', 'read', 'standard_only', 'write'])
+    && guard.deniedNames(sessionId).length === 0 && promptHandlers.length === 0,
+    layer.visibleNames(agent).join(',') + ' bindings=' + layer.effectiveBindings(agent).join(',') + ' guard=' + guard.deniedNames(sessionId).join(','))
 }
 
-// ---------------------------------------------------------------- 12c. 已有软切换状态时被拒：原有状态必须原样保留
+// ---------------------------------------------------------------- 12c. 已有软切换状态再切真实 PTC：旧挂载先还原，再按目标绑定重建
 {
   const sessionId = 'session-m12c-00000012'
   const layer = makeModernToolLayer({
     presetTools: [makeTool('standard_only')],
     targetTools: [makeTool('ptc_new_tool')],
   })
-  const { ctx } = makeCtx(layer, { sessionId })
+  const { ctx, agent, promptHandlers } = makeCtx(layer, { sessionId, capturePrompt: true })
   const first = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
   check('前提：先完成一次普通软切换', first.ok === true, first.reason ?? '')
   const beforeRecord = JSON.stringify(snapshot.get(sessionId))
-  const beforeVisible = layer.visibleNames().join(',')
-  const beforeSinks = JSON.stringify(layer.sinks)
   layer.setTargetIsPtc(true)
   const result = await switchMod.switchMode(ctx, { sessionId, modeId: 'ptc', capabilities })
-  check('先软切换过 → 再切 PTC 被拒', result.ok === false, result.ok ? '意外成功' : result.reason)
-  check('被拒后原快照原样保留',
-    JSON.stringify(snapshot.get(sessionId)) === beforeRecord,
+  check('先软切换过 → 再切真实 PTC 成功', result.ok === true && result.snapshot.scoped === true,
+    result.ok ? JSON.stringify(result.snapshot) : result.reason)
+  check('旧快照被新快照替换（不是原样保留旧记录）',
+    JSON.stringify(snapshot.get(sessionId)) !== beforeRecord && result.ok && result.snapshot.toMode === 'ptc',
     JSON.stringify(snapshot.get(sessionId)))
-  check('被拒后已有挂载/卸载未被动过',
-    layer.visibleNames().join(',') === beforeVisible && JSON.stringify(layer.sinks) === beforeSinks
-      && guard.deniedNames(sessionId).includes('standard_only'),
-    beforeVisible + ' → ' + layer.visibleNames().join(','))
-  await switchMod.revertMode(ctx, { sessionId })
+  check('PTC 绑定工具 + run_code 都记为新增，标准层工具被卸载',
+    result.ok && JSON.stringify(result.snapshot.attached.slice().sort()) === JSON.stringify(['ptc_new_tool', 'run_code'])
+      && JSON.stringify(result.snapshot.denied) === JSON.stringify(['standard_only']),
+    result.ok ? JSON.stringify(result.snapshot) : '')
+  check('真实 PTC 根生效后程序内绑定含 read/write/ptc_new_tool，层里不再残留 standard_only',
+    JSON.stringify(layer.visibleNames(agent)) === JSON.stringify(['run_code'])
+      && JSON.stringify(layer.effectiveBindings(agent).slice().sort()) === JSON.stringify(['ptc_new_tool', 'read', 'write'])
+      && !layer.tools.visible(agent).has('standard_only') && !layer.tools.visible(agent).has('ptc_only_tool'),
+    layer.effectiveBindings(agent).join(',') + ' layer=' + [...layer.tools.visible(agent).keys()].join(','))
+  check('PTC 新 guard 只拦 standard_only；提示词换成 PTC 且 SDK 含新绑定',
+    JSON.stringify(guard.deniedNames(sessionId)) === JSON.stringify(['standard_only']) && promptHandlers.length === 1,
+    guard.deniedNames(sessionId).join(',') + ' handlers=' + promptHandlers.length)
+  const oldAssembly = { sections: [{ name: 'mode.standard', text: 'standard text' }] }
+  const assembled = promptHandlers.length === 1
+    ? await promptHandlers[0](oldAssembly, { toolStep: { agent, declarations: [layer.targetPtcRoot.get('run_code')] } }, () => Promise.resolve(oldAssembly))
+    : oldAssembly
+  const assembledText = assembled.sections.map(section => section.text).join('\n')
+  check('PTC SDK 按当前 layer 渲染出 ptc_new_tool',
+    assembledText.includes('declare const tools: { read; write; ptc_new_tool }')
+      && assembledText.includes('only tool you can call directly'), assembledText)
+  const reverted = await switchMod.revertMode(ctx, { sessionId })
+  check('回退后回到最初的 native 根（只撤掉本次新挂载）', reverted.ok === true
+    && JSON.stringify(layer.visibleNames(agent).slice().sort()) === JSON.stringify(['read', 'standard_only', 'write'])
+    && guard.deniedNames(sessionId).length === 0 && promptHandlers.length === 0,
+    layer.visibleNames(agent).join(',') + ' guard=' + guard.deniedNames(sessionId).join(','))
 }
 
 // ---------------------------------------------------------------- 13. 宿主读不到工具集：降级为只换提示词，绝不误 deny
