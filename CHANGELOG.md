@@ -4,6 +4,19 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.1.16] - 2026-12-25
+
+### 适配 DSH 0.4.0-alpha.1（4.0.0 预发布）
+- **会话迁移改用 0.4 的导入通道**：先 `sessionData.create(id, meta, { seed, inheritedEventCount })`，再把可写句柄交给 `agents.createFromData(data, { agentOptions, setup })`；保留旧的 `agents.create` 分支，不直接写会话日志。能力探测同步要求 `sessionData.create`。
+- **工作区不再依赖 `workspace.path`**：通过 `workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)` 取主目录，列表时间戳兼容 ISO 字符串；迁移归档、目标置顶与旧格式仍可用。
+- **当前模式识别改用 Session 实例**：`currentModeOf` 先向 `sessions.get(id)` 取实例再调用 `presets.presetForSession(session)`，失败时回退旧调用形态。
+- `engines.dsh` 增加 `>=0.4.0-alpha.1 <0.5.0-0`；旧 rc.x 范围保留。
+
+### 验证
+- 在隔离 profile 中用真实 DSH 0.4.0-alpha.1 运行时验证迁移：迁到 PTC（`run_code`）与迁到 chat（`web_fetch`，并归档旧会话）均成功；重启回读确认原消息、来源标记、备注与置顶保留。
+- 切换、提示词、菜单与渲染回归通过：`npm run smoke` 全绿（含 126 项切换检查），`node scripts/build-client.mjs --check` 通过。
+- 仅适配 `dsh-mode-exchange`；未修改宿主安装、用户 profile 或其他插件。
+
 ## [0.1.15] - 2026-12-21
 
 ### 修复

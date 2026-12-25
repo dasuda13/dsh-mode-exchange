@@ -10,9 +10,10 @@
  *   ⑥ archive  可选：归档旧会话（先备份再归档）
  *   ⑦ report   输出迁移报告
  *
- * ③④ 在本实现里是同一次 `agents.create()` 调用 —— 这是宿主唯一一条
- * 「带着历史启动一个活会话」的通路（`dsh-agent-loop` 的 createAgent 内部
- * 会把 seed 交给 `sessions.prepare()` 再由 `Session` 构造函数校验并落盘）。
+ * ③④ 是同一次启动：rc.x 走 `agents.create({ seed, inheritedEventCount })`；
+ * 0.4+ 的 agents.create 只建空会话，必须先 `sessionData.create(id, meta, { seed, inheritedEventCount })`
+ * 得到可写 SessionData，再交给 `agents.createFromData(data, { agentOptions, setup })`。
+ * 两条路都由宿主校验 seed 并落盘，插件不直接写会话日志。
  * 之所以还要分成两个步骤展示，是因为它们的失败语义不同：
  *   · create 失败 = 没有新会话，旧会话原样保留；
  *   · import 失败 = 新会话已建但历史没写进去，此时保留新会话与日志文件，
@@ -38,7 +39,7 @@ import {
 } from './export.js'
 import { resolveMode } from './modes.js'
 import { liveAgent, serviceOf, sessionCwd, sessionHeader, sessionTitleOf } from './services.js'
-import { workspaceTargetOf } from './roster.js'
+import { workspacePathOf, workspaceTargetOf } from './roster.js'
 
 /** 进行中的任务（只在内存；台账在磁盘）。 */
 const jobs = new Map()
@@ -506,10 +507,12 @@ function srcLabel(sessionId) {
 /**
  * 用 seed 创建新会话并装配目标模式（FR-8 ③④ 的宿主侧实现）。
  *
- * 这是对 `dsh-agent-loop` 里 resume 通路的等价复刻：
- *   `agents.create({ sessionId, seed, inheritedEventCount, meta: { isSeeded: true, agentPreset }, setup })`
+ * 两条宿主通道：
+ *   · rc.x：`agents.create({ sessionId, seed, inheritedEventCount, meta, setup })`；
+ *   · 0.4+：`sessionData.create(sessionId, meta, { seed, inheritedEventCount })`，
+ *     再把返回的 SessionData 交给 `agents.createFromData(data, { agentOptions, setup })`。
  * 其中 setup 负责把目标 preset 真的 mount 到新 Agent 的作用域上——
- * `agents.create()` 自己不会装配模式，必须由调用方在 setup 里做。
+ * 宿主不会替调用方装配模式。
  *
  * @param {any} ctx
  * @param {{ sessionId: string, cwd?: string, modeId: string, seed: any[], inheritedEventCount: number }} input
@@ -517,9 +520,6 @@ function srcLabel(sessionId) {
  */
 async function createWithHistory(ctx, input) {
   const agents = serviceOf(ctx, 'agents')
-  if (agents === undefined || typeof agents.create !== 'function') {
-    return { ok: false, reason: '运行时不提供 agents.create，无法带着历史创建会话。' }
-  }
   const presets = serviceOf(ctx, 'agentPresets')
   if (presets === undefined || typeof presets.mount !== 'function') {
     return { ok: false, reason: '运行时不提供 agentPresets.mount，无法在 setup 中装配目标模式。' }
@@ -527,21 +527,53 @@ async function createWithHistory(ctx, input) {
 
   /** @type {import('../../types/index.d.ts').Capabilities} */
   const agentOptions = readAgentOptions(ctx)
+  const meta = {
+    isSeeded: true,
+    agentPreset: input.modeId,
+    ...(typeof input.cwd === 'string' && input.cwd.length > 0 ? { cwd: input.cwd } : {}),
+  }
+  const setup = async agentCtx => {
+    await presets.mount(agentCtx, input.modeId)
+  }
 
+  // 0.4+：先由 sessionData 校验 seed 并建立可写句柄，再由 agents 接管启动。
+  if (typeof agents?.createFromData === 'function') {
+    const sessionData = serviceOf(ctx, 'sessionData')
+    if (typeof sessionData?.create !== 'function') {
+      return { ok: false, reason: '运行时不提供 sessionData.create，无法带着历史创建会话。' }
+    }
+    let data
+    try {
+      data = await sessionData.create(input.sessionId, meta, {
+        seed: input.seed,
+        inheritedEventCount: input.inheritedEventCount,
+      })
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+    }
+    if (data === null || typeof data !== 'object') {
+      return { ok: false, reason: 'sessionData.create 没有返回可写的会话数据。' }
+    }
+    try {
+      // 从进入 createFromData 起，writer 的清理责任归 agents（失败时由它关闭），这里不能重复 close。
+      const handle = await agents.createFromData(data, { agentOptions, setup })
+      return { ok: true, agent: handle.agent }
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  if (typeof agents?.create !== 'function') {
+    return { ok: false, reason: '运行时不提供 agents.create 或 agents.createFromData，无法带着历史创建会话。' }
+  }
   try {
     const handle = await agents.create({
       sessionId: input.sessionId,
       seed: input.seed,
       inheritedEventCount: input.inheritedEventCount,
-      meta: {
-        isSeeded: true,
-        agentPreset: input.modeId,
-        ...(typeof input.cwd === 'string' && input.cwd.length > 0 ? { cwd: input.cwd } : {}),
-      },
+      meta,
       agentOptions,
-      setup: async agentCtx => {
-        await presets.mount(agentCtx, input.modeId)
-      },
+      setup,
     })
     return { ok: true, agent: handle.agent }
   } catch (error) {
@@ -750,7 +782,7 @@ async function attachToWorkspace(ctx, sessionId, cwd, workspaceId) {
     }
     const list = typeof registry.list === 'function' ? registry.list() : []
     const hit = Array.isArray(list)
-      ? list.find(workspace => typeof workspace?.path === 'string' && workspace.path === cwd)
+      ? list.find(workspace => workspacePathOf(ctx, workspace) === cwd)
       : undefined
     if (hit === undefined || typeof hit.attachSession !== 'function') return false
     await hit.attachSession(sessionId)

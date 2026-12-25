@@ -40,6 +40,38 @@ function basenameOf(cwd) {
 }
 
 /**
+ * 工作区的主目录。
+ * rc.x 直接带 workspace.path；0.4+ 的工作区不再拥有目录，只存 defaultEnvironmentId，
+ * 目录要问 registry.environments.mainDirectory(envId)。两种形状都兼容。
+ * @param {any} ctx
+ * @param {any} workspace
+ * @returns {string | undefined}
+ */
+export function workspacePathOf(ctx, workspace) {
+  if (workspace === null || typeof workspace !== 'object') return undefined
+  if (typeof workspace.path === 'string' && workspace.path.length > 0) return workspace.path
+  const registry = serviceOf(ctx, 'workspaceRegistry')
+  const envId = workspace.defaultEnvironmentId
+  if (typeof envId !== 'string' || typeof registry?.environments?.mainDirectory !== 'function') return undefined
+  try {
+    const dir = registry.environments.mainDirectory(envId)
+    return typeof dir === 'string' && dir.length > 0 ? dir : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 面板时间戳统一成毫秒数；0.4+ 工作区给的是 ISO 字符串。 */
+function timestampOf(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+/**
  * 收集所有能看到的会话 header（按来源优先级去重）。
  *
  * 顺序即展示顺序：sessionQuery.listSessions() 是宿主的「newest-first」口径，
@@ -199,7 +231,7 @@ export function listWorkspaceBriefs(ctx) {
     const workspace = entry.workspace
     const id = typeof workspace.id === 'string' ? workspace.id : undefined
     if (id === undefined) continue
-    const path = typeof workspace.path === 'string' ? workspace.path : ''
+    const path = workspacePathOf(ctx, workspace) ?? ''
     const title = typeof workspace.title === 'string' && workspace.title.length > 0
       ? workspace.title
       : (basenameOf(path) ?? id)
@@ -208,7 +240,7 @@ export function listWorkspaceBriefs(ctx) {
       title,
       path,
       sessionIds: entry.sessionIds.filter(sessionId => typeof sessionId === 'string'),
-      createdAt: typeof workspace.createdAt === 'number' ? workspace.createdAt : null,
+      createdAt: timestampOf(workspace.createdAt),
     })
   }
   return briefs
@@ -232,7 +264,7 @@ export async function workspaceTargetOf(ctx, workspaceId) {
   const shape = workspace => {
     if (workspace === null || typeof workspace !== 'object') return undefined
     const id = typeof workspace.id === 'string' ? workspace.id : undefined
-    const path = typeof workspace.path === 'string' ? workspace.path : undefined
+    const path = workspacePathOf(ctx, workspace)
     if (id === undefined || path === undefined || path.length === 0) return undefined
     const title = typeof workspace.title === 'string' && workspace.title.length > 0
       ? workspace.title

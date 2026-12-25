@@ -25,6 +25,7 @@ const OPTIONAL = [
   'userQuestions',
   'sessions',
   'workspaces',
+  'sessionData',
 ]
 
 /**
@@ -130,10 +131,20 @@ export function probeCapabilities(ctx, resolved) {
   const services = resolved.services
   const notes = []
 
-  // ① 真导入通道：agents.create 是否接受 seed + inheritedEventCount。
-  //    这是 fork 走同一条通道，存在即说明 seed 真导入可用（档位 A）。
-  const seedCreate = typeof services.agents?.create === 'function'
-  if (!seedCreate) notes.push('缺少 agents.create，无法真导入原生消息序列，迁移将降级为「空白会话 + 引导」。')
+  // ① 真导入通道（档位 A）。
+  //    rc.x：agents.create({ seed, inheritedEventCount }) 直接接受历史。
+  //    alpha（0.4+）：agents.create 只建空会话，必须先 sessionData.create(id, meta, { seed, ... })
+  //    得到可写 SessionData，再 agents.createFromData(data, { agentOptions, setup })。
+  //    两条路是互斥的：出现 createFromData 就要求 sessionData，不能回退到只建空会话的 create。
+  const writableDataImport = typeof services.agents?.createFromData === 'function'
+  const seedCreate = writableDataImport
+    ? typeof services.sessionData?.create === 'function'
+    : typeof services.agents?.create === 'function'
+  if (!seedCreate) {
+    notes.push(writableDataImport
+      ? '缺少 sessionData.create，无法真导入原生消息序列，迁移将降级为「空白会话 + 引导」。'
+      : '缺少 agents.create，无法真导入原生消息序列，迁移将降级为「空白会话 + 引导」。')
+  }
 
   // ② 按会话卸载工具：agent.ctx.tools.restrict 存在即说明能做作用域级限制。
   //    注意 restrict 要求 scoped context，这里是能力位而非调用点。

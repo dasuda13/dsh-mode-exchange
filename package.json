@@ -1,6 +1,6 @@
 {
   "name": "dsh-mode-exchange",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "private": false,
   "license": "MIT",
   "description": "在已存在的 DSH 会话中切换 Agent 模式（软切换），以及按目标模式迁移重建会话（真导入原生消息序列）。",
@@ -54,7 +54,7 @@
     "probe": "node scripts/probe.js --print"
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0",
+    "dsh": ">=0.2.2-rc.3 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0",
     "node": ">=22"
   },
   "dsh": {

@@ -987,8 +987,21 @@ async function revertMemory(sessionId) {
  * @returns {Promise<string | null>}
  */
 export async function currentModeOf(ctx, sessionId) {
+  const presets = serviceOf(ctx, 'agentPresets')
+  if (typeof presets?.presetForSession === 'function') {
+    // 0.4+ 只接受 Session 实例；先向 sessions 取实例，旧版不认时再退回 header/id。
+    try {
+      const sessions = serviceOf(ctx, 'sessions')
+      const session = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
+      if (session !== undefined) {
+        const value = presets.presetForSession(session)
+        if (typeof value === 'string' && value.length > 0) return value
+      }
+    } catch {
+      // 继续尝试旧调用形态
+    }
+  }
   try {
-    const presets = serviceOf(ctx, 'agentPresets')
     if (typeof presets?.presetForSession === 'function') {
       const header = await sessionHeader(ctx, sessionId)
       const value = presets.presetForSession(header ?? sessionId)
